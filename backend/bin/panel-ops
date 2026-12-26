@@ -1,0 +1,358 @@
+#!/usr/bin/env php
+<?php
+/**
+ * Привилегированный helper панели.
+ *
+ * Разрешайте его в sudoers только для www-data и только на этот файл:
+ *   www-data ALL=(root) NOPASSWD: /var/www/html/panel/backend/bin/panel-ops *
+ *
+ * Скрипт сам генерирует vhost по доверенному шаблону и проверяет,
+ * что DocumentRoot находится внутри paths.sites.
+ */
+
+declare(strict_types=1);
+
+if (PHP_SAPI !== 'cli') {
+    fwrite(STDERR, "CLI only\n");
+    exit(1);
+}
+
+$isRoot = function_exists('posix_geteuid')
+    ? posix_geteuid() === 0
+    : trim((string) @shell_exec('id -u')) === '0';
+if (!$isRoot) {
+    fwrite(STDERR, "This helper must run as root (use sudo -n).\n");
+    exit(1);
+}
+
+$command = $argv[1] ?? '';
+
+// Вызывается установщиком после записи config.local.php: фиксирует владельца/права
+// до того, как helper начнёт принимать остальные команды.
+if ($command === 'finalize-config') {
+    $configDir = dirname(__DIR__) . '/config';
+    if (!is_dir($configDir)) {
+        fwrite(STDERR, "Config directory not found\n");
+        exit(1);
+    }
+    @chown($configDir, 'root');
+    @chgrp($configDir, 'www-data');
+    @chmod($configDir, 0750);
+    foreach (['config.php', 'config.local.php', 'install.lock', 'install.key'] as $file) {
+        $path = $configDir . '/' . $file;
+        if (is_file($path)) {
+            @chown($path, 'root');
+            @chgrp($path, 'www-data');
+            @chmod($path, 0640);
+        }
+    }
+    echo "OK\n";
+    exit(0);
+}
+
+// Helper запускается от root и подключает PHP-конфиг. До require проверяем,
+// что конфиг и его каталог не может подменить пользователь веб-сервера.
+$configDir = dirname(__DIR__) . '/config';
+$webUser = function_exists('posix_getpwnam') ? posix_getpwnam('www-data') : false;
+$webUid = is_array($webUser) ? (int) $webUser['uid'] : null;
+
+$trustedFile = static function (string $path, ?int $webUid, string $label): void {
+    if (!is_file($path)) {
+        fail($label . ' not found');
+    }
+    $perms = fileperms($path);
+    if ($perms === false || ($perms & 0022) !== 0) {
+        fail($label . ' must not be writable by group or others');
+    }
+    if ($webUid !== null && fileowner($path) === $webUid) {
+        fail($label . ' must not be owned by www-data');
+    }
+};
+
+$configDirPerms = is_dir($configDir) ? fileperms($configDir) : false;
+if ($configDirPerms === false || ($configDirPerms & 0022) !== 0) {
+    fail('Config directory must not be writable by group or others');
+}
+if ($webUid !== null && fileowner($configDir) === $webUid) {
+    fail('Config directory must not be owned by www-data');
+}
+
+$trustedFile($configDir . '/config.php', $webUid, 'config.php');
+$trustedFile($configDir . '/config.local.php', $webUid, 'config.local.php');
+
+$config = require $configDir . '/config.php';
+$apache = $config['apache'] ?? [];
+$sitesRoot = realpath((string) ($config['paths']['sites'] ?? ''));
+$sitesAvailable = rtrim((string) ($apache['sites_available'] ?? '/etc/apache2/sites-available'), '/');
+$sitesEnabled = rtrim((string) ($apache['sites_enabled'] ?? '/etc/apache2/sites-enabled'), '/');
+$service = (string) ($apache['service'] ?? 'apache2');
+$logDir = rtrim((string) ($apache['log_dir'] ?? '/var/log/apache2'), '/');
+$zoneDomain = trim((string) ($config['domains']['zone'] ?? ''), '.');
+$adminDomain = trim((string) ($config['domains']['admin'] ?? ''), '.');
+if ($zoneDomain === '' && $adminDomain !== '') {
+    $zoneDomain = preg_replace('/^(admin|panel)\./i', '', $adminDomain) ?? '';
+}
+$serverAdmin = (string) ($apache['server_admin'] ?? 'admin@example.com');
+$certsRoot = rtrim((string) ($config['paths']['certs'] ?? dirname(__DIR__, 2) . '/storage/certs'), '/');
+
+function fail(string $message): never
+{
+    fwrite(STDERR, $message . "\n");
+    exit(1);
+}
+
+function run(string $command): array
+{
+    $output = [];
+    $code = 0;
+    exec($command . ' 2>&1', $output, $code);
+    return [$code, trim(implode("\n", $output))];
+}
+
+function reloadApache(string $service): void
+{
+    [$code, $output] = run('apachectl configtest');
+    if ($code !== 0) {
+        fail('Apache configtest failed: ' . $output);
+    }
+    [$code, $output] = run('systemctl reload ' . escapeshellarg($service));
+    if ($code !== 0) {
+        fail('Apache reload failed: ' . $output);
+    }
+}
+
+function resolveSiteSsl(string $siteKey, array $apache, string $certsRoot, string $zoneDomain): ?array
+{
+    if (!preg_match('/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/', $siteKey)) {
+        return null;
+    }
+    $siteCert = $certsRoot . '/' . $siteKey . '/fullchain.pem';
+    $siteKeyFile = $certsRoot . '/' . $siteKey . '/privkey.pem';
+    if (is_file($siteCert) && is_file($siteKeyFile)) {
+        return ['cert' => $siteCert, 'key' => $siteKeyFile];
+    }
+
+    if (!empty($apache['ssl'])) {
+        $cert = (string) ($apache['cert_path'] ?? '');
+        $key = (string) ($apache['key_path'] ?? '');
+        if ($cert !== '' && $key !== '' && is_file($cert) && is_file($key)) {
+            return ['cert' => $cert, 'key' => $key];
+        }
+
+        // Автопоиск wildcard-сертификата в типовых местах.
+        if ($zoneDomain !== '') {
+            $candidates = [
+                ['/var/www/html/cert/' . $zoneDomain . '.crt', '/var/www/html/cert/' . $zoneDomain . '.key'],
+                ['/etc/ssl/certs/' . $zoneDomain . '.crt', '/etc/ssl/private/' . $zoneDomain . '.key'],
+                ['/etc/letsencrypt/live/' . $zoneDomain . '/fullchain.pem', '/etc/letsencrypt/live/' . $zoneDomain . '/privkey.pem'],
+                ['/etc/letsencrypt/live/' . $zoneDomain . '/cert.pem', '/etc/letsencrypt/live/' . $zoneDomain . '/privkey.pem'],
+            ];
+            foreach ($candidates as [$candidateCert, $candidateKey]) {
+                if (is_file($candidateCert) && is_file($candidateKey)) {
+                    return ['cert' => $candidateCert, 'key' => $candidateKey];
+                }
+            }
+        }
+    }
+    return null;
+}
+
+function buildVhost(
+    string $domain,
+    string $sitePath,
+    string $logName,
+    string $logDir,
+    string $serverAdmin,
+    array $apache,
+    ?array $sslFiles = null
+): string {
+    $escapedPath = str_replace('"', '\\"', $sitePath);
+    $aliasLine = str_starts_with($domain, 'www.') ? '' : "    ServerAlias www.{$domain}\n";
+    $vhost = "<VirtualHost *:80>\n"
+        . "    ServerName {$domain}\n"
+        . $aliasLine
+        . "    ServerAdmin {$serverAdmin}\n"
+        . "    DocumentRoot \"{$escapedPath}\"\n\n"
+        . "    <Directory \"{$escapedPath}\">\n"
+        . "        Options -Indexes +FollowSymLinks\n"
+        . "        AllowOverride All\n"
+        . "        Require all granted\n"
+        . "    </Directory>\n\n"
+        . "    ErrorLog {$logDir}/{$logName}-error.log\n"
+        . "    CustomLog {$logDir}/{$logName}-access.log combined\n"
+        . "</VirtualHost>\n";
+
+    if ($sslFiles !== null) {
+        $cert = $sslFiles['cert'];
+        $key = $sslFiles['key'];
+        $vhost .= "\n<VirtualHost *:443>\n"
+            . "    ServerName {$domain}\n"
+            . $aliasLine
+            . "    ServerAdmin {$serverAdmin}\n"
+            . "    DocumentRoot \"{$escapedPath}\"\n\n"
+            . "    SSLEngine on\n"
+            . "    SSLCertificateFile {$cert}\n"
+            . "    SSLCertificateKeyFile {$key}\n\n"
+            . "    <Directory \"{$escapedPath}\">\n"
+            . "        Options -Indexes +FollowSymLinks\n"
+            . "        AllowOverride All\n"
+            . "        Require all granted\n"
+            . "    </Directory>\n\n"
+            . "    ErrorLog {$logDir}/{$logName}-ssl-error.log\n"
+            . "    CustomLog {$logDir}/{$logName}-ssl-access.log combined\n"
+            . "</VirtualHost>\n";
+    }
+
+    return $vhost;
+}
+
+function disableSite(string $fileName, string $sitesAvailable, string $sitesEnabled): void
+{
+    run('a2dissite ' . escapeshellarg($fileName));
+    foreach ([$sitesEnabled . '/' . $fileName, $sitesAvailable . '/' . $fileName] as $path) {
+        if (is_link($path) || is_file($path)) {
+            @unlink($path);
+        }
+    }
+}
+
+function installVhost(
+    string $fileName,
+    string $content,
+    string $sitesAvailable,
+    string $sitesEnabled,
+    string $service
+): void {
+    $configFile = $sitesAvailable . '/' . $fileName . '.conf';
+    $enabledFile = $sitesEnabled . '/' . $fileName . '.conf';
+    $tmp = tempnam($sitesAvailable, '.panel-');
+    if ($tmp === false) {
+        fail('Cannot create temp file in sites-available');
+    }
+    if (file_put_contents($tmp, $content) === false) {
+        @unlink($tmp);
+        fail('Cannot write vhost');
+    }
+    chmod($tmp, 0644);
+    if (!rename($tmp, $configFile)) {
+        @unlink($tmp);
+        fail('Cannot install vhost');
+    }
+
+    // Если в sites-enabled лежит обычный файл (например, после sed -i), a2ensite
+    // откажется его трогать — удаляем его, чтобы a2ensite создал симлинк.
+    if (is_file($enabledFile) && !is_link($enabledFile)) {
+        @unlink($enabledFile);
+    }
+
+    [$code, $output] = run('a2ensite ' . escapeshellarg($fileName . '.conf'));
+    if ($code !== 0) {
+        disableSite($fileName . '.conf', $sitesAvailable, $sitesEnabled);
+        fail('a2ensite failed: ' . $output);
+    }
+
+    [$code, $output] = run('apachectl configtest');
+    if ($code !== 0) {
+        disableSite($fileName . '.conf', $sitesAvailable, $sitesEnabled);
+        fail('Apache configtest failed: ' . $output);
+    }
+
+    [$code, $output] = run('systemctl reload ' . escapeshellarg($service));
+    if ($code !== 0) {
+        fail('Apache reload failed: ' . $output);
+    }
+}
+
+if ($command === 'reload') {
+    reloadApache($service);
+    echo "OK\n";
+    exit(0);
+}
+
+if ($command === 'domain-install' || $command === 'domain-remove') {
+    $domain = strtolower((string) ($argv[2] ?? ''));
+    if (!preg_match('/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/', $domain)) {
+        fail('Invalid domain');
+    }
+
+    if ($command === 'domain-remove') {
+        disableSite($domain . '.conf', $sitesAvailable, $sitesEnabled);
+        reloadApache($service);
+        echo "OK\n";
+        exit(0);
+    }
+
+    $sitePath = realpath((string) ($argv[3] ?? ''));
+    if ($sitePath === false || !is_dir($sitePath)) {
+        fail('Site path does not exist');
+    }
+    if ($sitesRoot === false || !str_starts_with($sitePath . DIRECTORY_SEPARATOR, $sitesRoot . DIRECTORY_SEPARATOR)) {
+        fail('Site path is outside paths.sites');
+    }
+
+    installVhost(
+        $domain,
+        buildVhost(
+            $domain,
+            $sitePath,
+            str_replace('.', '-', $domain),
+            $logDir,
+            $serverAdmin,
+            $apache,
+            resolveSiteSsl(basename($sitePath), $apache, $certsRoot, $zoneDomain)
+        ),
+        $sitesAvailable,
+        $sitesEnabled,
+        $service
+    );
+    echo "OK\n";
+    exit(0);
+}
+
+$siteName = strtolower((string) ($argv[2] ?? ''));
+if (!preg_match('/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/', $siteName)) {
+    fail('Invalid site name');
+}
+
+$configFile = $sitesAvailable . '/' . $siteName . '.conf';
+
+if ($command === 'vhost-remove') {
+    disableSite($siteName . '.conf', $sitesAvailable, $sitesEnabled);
+    reloadApache($service);
+    echo "OK\n";
+    exit(0);
+}
+
+if ($command !== 'vhost-install') {
+    fail('Usage: panel-ops vhost-install <site> <path> | vhost-remove <site> | reload');
+}
+
+$sitePath = realpath((string) ($argv[3] ?? ''));
+if ($sitePath === false || !is_dir($sitePath)) {
+    fail('Site path does not exist');
+}
+if ($sitesRoot === false || !str_starts_with($sitePath . DIRECTORY_SEPARATOR, $sitesRoot . DIRECTORY_SEPARATOR)) {
+    fail('Site path is outside paths.sites');
+}
+
+if ($zoneDomain === '') {
+    fail('Domain zone is not configured (set domains.admin to admin.<zone> or domains.zone)');
+}
+$domain = $siteName . '.' . $zoneDomain;
+installVhost(
+    $siteName,
+    buildVhost(
+        $domain,
+        $sitePath,
+        $siteName,
+        $logDir,
+        $serverAdmin,
+        $apache,
+        resolveSiteSsl($siteName, $apache, $certsRoot, $zoneDomain)
+    ),
+    $sitesAvailable,
+    $sitesEnabled,
+    $service
+);
+
+echo "OK\n";

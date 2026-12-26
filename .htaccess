@@ -1,0 +1,50 @@
+# H4CK3R Panel — Apache 2.4
+# Для Nginx используйте конфиг из DEPLOY.md.
+
+Options -Indexes -MultiViews
+DirectoryIndex index.php index.html
+
+RewriteEngine On
+
+# Закрываем внутренние каталоги и служебные файлы.
+RewriteRule ^(backend|storage)(/|$) - [F,L]
+RewriteRule ^(logs|backups)(/|$) - [F,L]
+
+<FilesMatch "(^\.|\.(log|sql|sqlite|zip|tar|gz|bak|key|lock|ini|yml|yaml|md|sh|bash)$|config\.local\.php$|install\.key$)">
+    Require all denied
+</FilesMatch>
+
+<IfModule mod_headers.c>
+    Header set X-Content-Type-Options "nosniff"
+    Header set X-Frame-Options "DENY"
+    Header set Referrer-Policy "strict-origin-when-cross-origin"
+    Header set Permissions-Policy "geolocation=(), microphone=(), camera=()"
+</IfModule>
+
+<IfModule mod_php.c>
+    php_flag display_errors off
+    php_value upload_max_filesize 100M
+    php_value post_max_size 100M
+    php_value max_execution_time 300
+    php_value memory_limit 256M
+</IfModule>
+
+<IfModule mod_php8.c>
+    php_flag display_errors off
+    php_value upload_max_filesize 100M
+    php_value post_max_size 100M
+    php_value max_execution_time 300
+    php_value memory_limit 256M
+</IfModule>
+
+# Файлы главной страницы из frontend/mainsite доступны и по корневым относительным
+# ссылкам (например, /style.css -> /frontend/mainsite/style.css).
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteCond %{DOCUMENT_ROOT}/frontend/mainsite/$1 -f
+RewriteRule ^(.+)$ frontend/mainsite/$1 [L]
+
+# SPA/fallback на главный index.
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule ^ index.php [L]

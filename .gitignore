@@ -1,0 +1,19 @@
+# Локальная конфигурация и секреты
+backend/config/config.local.php
+backend/config/install.key
+backend/config/install.lock
+
+# Логи, временные файлы, резервные копии
+storage/logs/*
+storage/tmp/*
+storage/certs/*
+logs/*
+backups/*
+
+# Пользовательские сайты, если каталог оказался внутри проекта
+user_sites/*
+
+# Служебные файлы ОС и редакторов
+.DS_Store
+Thumbs.db
+*.swp
