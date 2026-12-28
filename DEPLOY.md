@@ -3,9 +3,12 @@
 Панель управления хостингом на PHP 8 + MySQL/MariaDB. Панель открывается на домене админки
 (`admin.<домен>`), пользовательские сайты — на своих поддоменах и привязанных доменах.
 
-Документ описывает production-установку на Linux (пример — Ubuntu 24.04 + Apache 2.4 +
-MariaDB), ручную настройку Nginx, TLS, sudoers для управления vhost-ами, резервное
-копирование и проверку безопасности.
+Документ начинается с подготовки чистого сервера (DNS, Apache, PHP 8.4, MySQL 8, phpMyAdmin,
+SSL), затем идёт установка панели, а после — TLS для сайтов, Nginx, обслуживание, безопасность,
+диагностика и структура проекта.
+
+Все примеры анонимизированы: замените `example.com`, `admin.example.com`, `pma.example.com`
+и `203.0.113.10` на свои значения.
 
 > Панель не является хостингом «из коробки»: она управляет файлами сайтов, базами данных
 > и vhost-ами на одном сервере. DNS, TLS-сертификаты, почта и FTP настраиваются отдельно.
@@ -16,7 +19,7 @@ MariaDB), ручную настройку Nginx, TLS, sudoers для управ�
 
 ### Сервер
 
-- Linux-сервер с root/sudo (Ubuntu 22.04/24.04 или Debian 12).
+- Linux-сервер с root/sudo (пример в гайде — Ubuntu 24.04; подойдут также Ubuntu 22.04 / Debian 12).
 - Статический IP и доступ к DNS-зоне домена.
 - 2 ГБ RAM и 10 ГБ диска — минимум для панели и нескольких небольших сайтов.
 
@@ -24,235 +27,350 @@ MariaDB), ручную настройку Nginx, TLS, sudoers для управ�
 
 | Компонент | Версия | Примечание |
 |---|---|---|
-| PHP | 8.0+ (рекомендуется 8.2/8.3) | `pdo`, `pdo_mysql`, `openssl`, `mbstring`, `json`, `session` |
-| MySQL / MariaDB | MySQL 5.7+ / MariaDB 10.3+ | InnoDB, utf8mb4 |
+| PHP | 8.0+ (рекомендуется 8.2/8.3/8.4) | `pdo`, `pdo_mysql`, `openssl`, `mbstring`, `json`, `session` |
+| MySQL / MariaDB | MySQL 5.7+ (в гайде MySQL 8) / MariaDB 10.3+ | InnoDB, utf8mb4 |
 | Apache | 2.4 | `mod_rewrite`, `mod_headers`, `mod_ssl` |
 | PHP CLI | та же версия | нужен для `backend/bin/panel-ops` |
+| openssl (CLI) | — | генерация самоподписанных сертификатов панели и phpMyAdmin |
 | sudo | — | только для запуска helper-скрипта от root |
 
 Дополнительно для сайтов пользователей обычно нужны `php-curl`, `php-xml`, `php-zip`,
 `php-gd`, `php-intl`.
 
-### Домены и DNS
+### Домены, DNS и итоговая схема
 
 Пример ниже использует:
 
-- `example.com` — основной домен (портфолио);
-- `admin.example.com` — панель;
-- `*.example.com` — сайты пользователей (`demo.example.com`).
+| Что | Где / значение |
+|---|---|
+| IP сервера | `203.0.113.10` |
+| Основной домен | `example.com`, `www.example.com` |
+| Домен панели (админки) | `admin.example.com` |
+| Домен phpMyAdmin | `pma.example.com` |
+| Сайты пользователей | `*.example.com` (например, `demo.example.com`) |
+| Каталог панели | `/var/www/html/panel` |
+| Каталог phpMyAdmin | `/var/www/html/phpmyadmin` |
+| Каталог сайтов | `/var/www/html/user_sites/<логин>/sites/<сайт>` |
+| Бэкапы удалённых сайтов | `/var/www/html/backups` |
+| Сертификат провайдера (если есть) | `/etc/ssl/certs/example.com.crt` + `/etc/ssl/private/example.com.key` |
 
-Создайте DNS-записи:
+Зона поддоменов сайтов определяется из домена админки (`admin.example.com` → `example.com`).
+Основной домен к панели не привязан: позже вы привязываете его к нужному сайту во вкладке
+«Домены».
 
-```dns
-example.com.        A      203.0.113.10
-admin.example.com.  A      203.0.113.10
-*.example.com.      A      203.0.113.10
+Создайте DNS-записи у регистратора:
+
+| Тип | Имя | Значение |
+|---|---|---|
+| A | `@` (`example.com`) | `203.0.113.10` |
+| A | `www` | `203.0.113.10` |
+| A | `admin` | `203.0.113.10` |
+| A | `pma` | `203.0.113.10` |
+| A | `*` (wildcard для сайтов панели) | `203.0.113.10` |
+
+Если есть IPv6 — добавьте соответствующие `AAAA`. Wildcard-запись нужна потому, что каждый
+новый сайт получает собственный поддомен.
+
+Проверка с сервера:
+
+```bash
+sudo apt update && sudo apt install -y dnsutils
+dig +short example.com
+dig +short admin.example.com
+dig +short demo.example.com    # wildcard
 ```
 
-Если есть IPv6 — добавьте соответствующие `AAAA`. Wildcard-запись нужна потому, что
-каждый новый сайт получает собственный поддомен.
+Все три команды должны вернуть IP сервера.
 
 ---
 
-## 2. Быстрая установка на Ubuntu/Debian + Apache
+## 2. Подготовка сервера к установке (Ubuntu 24.04 + Apache 2.4 + PHP 8.4 + MySQL 8 + phpMyAdmin)
 
-### 2.1. Пакеты
+Все команды выполняются на сервере от `root` или через `sudo`.
+
+### 2.1. Обновление системы, пакеты и фаервол
 
 ```bash
-sudo apt update
-sudo apt install -y \
-  apache2 mariadb-server \
-  php php-cli php-mysql php-mbstring php-xml php-curl php-zip php-gd php-intl \
-  libapache2-mod-php
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y curl ca-certificates lsb-release apt-transport-https software-properties-common git unzip openssl
 
+sudo ufw allow OpenSSH
+sudo ufw allow 'Apache Full'    # 80 и 443
+sudo ufw status
+```
+
+Если у провайдера есть внешний фаервол — откройте там 80 и 443.
+
+### 2.2. Apache 2.4
+
+```bash
+sudo apt install -y apache2
 sudo a2enmod rewrite headers ssl
+sudo systemctl enable --now apache2
+apache2 -v
+ss -tlnp | grep -E ':80|:443'
+```
+
+### 2.3. PHP 8.4
+
+В Ubuntu 24.04 штатный PHP — 8.3; PHP 8.4 ставится из `packages.sury.org`.
+
+```bash
+sudo curl -sSLo /usr/share/keyrings/deb.sury.org-php.gpg https://packages.sury.org/php/apt.gpg
+sudo sh -c 'echo "deb [signed-by=/usr/share/keyrings/deb.sury.org-php.gpg] https://packages.sury.org/php/ $(lsb_release -sc) main" > /etc/apt/sources.list.d/php.list'
+sudo apt update
+
+sudo apt install -y \
+  libapache2-mod-php8.4 php8.4-cli \
+  php8.4-mysql php8.4-mbstring php8.4-xml php8.4-curl \
+  php8.4-zip php8.4-gd php8.4-intl php8.4-bcmath
+```
+
+Переключение с PHP 8.3, если он стоял:
+
+```bash
+sudo a2dismod php8.3 2>/dev/null || true
+sudo a2enmod php8.4
+sudo update-alternatives --set php /usr/bin/php8.4
 sudo systemctl restart apache2
 ```
 
-Если планируется PHP-FPM вместо `mod_php`:
+Проверка:
 
 ```bash
-sudo apt install -y php8.3-fpm libapache2-mod-fcgid
-sudo a2enmod proxy_fcgi setenvif
-sudo a2enconf php8.3-fpm
+php -v
+apachectl -M | grep php
+php -m | grep -Ei 'pdo_mysql|mysqli|openssl|mbstring|zip|gd|curl|intl'
 ```
 
-### 2.2. Каталоги
+Для панели нужны `pdo_mysql`, `openssl`, `mbstring`, `json`, `session`; PHP CLI той же версии
+используется helper-скриптом `panel-ops`. Утилита `openssl` (пакет в 2.1) нужна для генерации
+самоподписанных сертификатов панели и phpMyAdmin.
 
-Рекомендуемая схема:
-
-```text
-/var/www/html/panel/          # код панели (DocumentRoot админки)
-/var/www/html/user_sites/     # сайты пользователей (вне DocumentRoot)
-/var/www/html/backups/        # резервные копии удалённых сайтов
-```
+Удалите тестовый файл, если создавали:
 
 ```bash
-sudo mkdir -p /var/www/html/panel /var/www/html/user_sites /var/www/html/backups
+sudo rm -f /var/www/html/info.php
 ```
 
-Скопируйте содержимое папки `test/` в `/var/www/html/panel/`:
+### 2.4. MySQL 8 и база данных панели
 
 ```bash
-sudo rsync -a --exclude 'backend/config/config.local.php' \
-  --exclude 'backend/config/install.lock' \
-  ./test/ /var/www/html/panel/
+sudo apt install -y mysql-server
+sudo systemctl enable --now mysql
+mysql --version
 ```
 
-Если панель разворачивается из git, добавьте `test/` в репозиторий, а `config.local.php`,
-`install.lock`, `storage/logs/*`, `user_sites/*` и `backups/*` — в `.gitignore`
-(этот файл уже есть в проекте).
-
-### 2.3. Права доступа
-
-Код принадлежит root, веб-серверу нужна запись только в `backend/config` и `storage`.
-Каталоги сайтов и бэкапов должны быть доступны `www-data`.
+Базовая защита (root на Ubuntu ходит через `auth_socket` — пароль не спрашивается):
 
 ```bash
+sudo mysql_secure_installation
+```
+
+Ответы: validate password — `N` (или `Y`), изменить пароль root — `N`, удалить анонимных — `Y`,
+запретить root удалённо — `Y`, удалить test — `Y`, перезагрузить права — `Y`.
+
+Проверка, что MySQL слушает только локально:
+
+```bash
+ss -tlnp | grep 3306              # ожидается 127.0.0.1:3306
+sudo mysql -e "SELECT user, host, plugin FROM mysql.user WHERE user='root';"
+```
+
+База и пользователь панели (можно создать здесь или дать установщику создать самому):
+
+```bash
+sudo mysql <<'SQL'
+CREATE DATABASE panel_auth CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER 'panel_user'@'localhost' IDENTIFIED BY 'СложныйПароль_1';
+GRANT ALL PRIVILEGES ON panel_auth.* TO 'panel_user'@'localhost';
+FLUSH PRIVILEGES;
+SQL
+```
+
+Если панель будет создавать базы для сайтов — отдельный пользователь:
+
+```bash
+sudo mysql <<'SQL'
+CREATE USER 'panel_provision'@'localhost' IDENTIFIED BY 'СложныйПароль_2';
+GRANT CREATE ON *.* TO 'panel_provision'@'localhost';
+GRANT CREATE USER ON *.* TO 'panel_provision'@'localhost';
+GRANT ALL PRIVILEGES ON `site\_%`.* TO 'panel_provision'@'localhost' WITH GRANT OPTION;
+FLUSH PRIVILEGES;
+SQL
+```
+
+`panel_provision` нужен только если в панели включено создание баз данных для сайтов.
+Он не должен иметь прав на `panel_auth` или другие системные базы.
+
+Если нужен вход в phpMyAdmin под root — задайте root пароль (сменит `auth_socket` на пароль):
+
+```sql
+ALTER USER 'root'@'localhost'
+  IDENTIFIED WITH caching_sha2_password BY 'ОченьСложныйПароль_2026!';
+FLUSH PRIVILEGES;
+```
+
+После этого `sudo mysql` перестанет пускать без пароля (будет `mysql -u root -p`). Вернуть обратно:
+
+```sql
+ALTER USER 'root'@'localhost' IDENTIFIED WITH auth_socket;
+FLUSH PRIVILEGES;
+```
+
+> **MariaDB вместо MySQL.** Установите `mariadb-server`, команды SQL те же (вход — `sudo mariadb`).
+> Убедитесь, что MariaDB слушает только localhost: в `/etc/mysql/mariadb.conf.d/50-server.cnf`
+> `bind-address = 127.0.0.1`, затем `sudo systemctl restart mariadb`.
+
+### 2.5. phpMyAdmin в `/var/www/html/phpmyadmin`
+
+```bash
+sudo apt install -y phpmyadmin
+```
+
+В мастере:
+
+- Web server to reconfigure: `apache2`
+- Configure database with dbconfig-common: `Yes`
+- пароль служебного пользователя `phpmyadmin@localhost` — задайте и запомните.
+
+Пакет ставит файлы в `/usr/share/phpmyadmin`; часть JS/CSS оформлена символическими ссылками.
+Копируйте с `-L`, чтобы ссылки заменились реальными файлами (обычный `cp -r` оставит битые
+ссылки и даст 403 AH00037):
+
+```bash
+sudo rm -rf /var/www/html/phpmyadmin
+sudo cp -rL /usr/share/phpmyadmin /var/www/html/phpmyadmin
+sudo chown -R www-data:www-data /var/www/html/phpmyadmin
+sudo find /var/www/html/phpmyadmin -type d -exec chmod 755 {} +
+sudo find /var/www/html/phpmyadmin -type f -exec chmod 644 {} +
+sudo systemctl reload apache2
+find /var/www/html/phpmyadmin -type l | wc -l     # должно быть 0
+```
+
+Панель ищет копию phpMyAdmin именно в `/var/www/html/phpmyadmin` (также проверяются `pma`,
+`phpMyAdmin`, `phpmyadmin5` и папки с `config.inc.php`/`libraries/classes`).
+
+### 2.6. SSL-сертификат до установки панели
+
+**Вариант с доверенным сертификатом провайдера.** Для панели, phpMyAdmin и поддоменов сайтов
+подойдёт wildcard-сертификат `*.example.com` (+ `example.com`). Положите полную цепочку в
+`/etc/ssl/certs/example.com.crt`, приватный ключ — в `/etc/ssl/private/example.com.key`
+(файлы загружаются с вашего ПК, например через `scp` из PowerShell или WinSCP/FileZilla):
+
+```bash
+sudo mkdir -p /etc/ssl/private
+sudo chown root:root /etc/ssl/certs/example.com.crt /etc/ssl/private/example.com.key
+sudo chmod 644 /etc/ssl/certs/example.com.crt
+sudo chmod 600 /etc/ssl/private/example.com.key
+
+# хеши сертификата и ключа должны совпасть
+openssl x509 -noout -modulus -in /etc/ssl/certs/example.com.crt | openssl md5
+openssl rsa  -noout -modulus -in /etc/ssl/private/example.com.key | openssl md5
+openssl x509 -in /etc/ssl/certs/example.com.crt -noout -subject -issuer -dates -ext subjectAltName
+```
+
+Если ключ был с паролем — расшифруйте: `openssl pkey -in key.pem -out key.dec` и используйте
+`key.dec`. Если цепочка отдельная (`ca-bundle.crt`) — склейте её с сертификатом в один `.crt`.
+
+**Если доверенного сертификата нет** — ничего не кладите: при установке панель сама сгенерирует
+самоподписанный сертификат для доменов панели и phpMyAdmin (SAN: `admin.example.com`,
+`www.admin.example.com`, `pma.example.com`, `www.pma.example.com`) в
+`/var/www/html/panel/storage/certs/panel-selfsigned/` и включит HTTPS в `panel.conf` и `pma.conf`.
+Браузер покажет предупреждение — позже положите доверенный сертификат по путям выше и выполните
+`sudo /var/www/html/panel/backend/bin/panel-ops panel-vhosts-install`.
+
+> Сертификат только на `example.com` (без wildcard) не покроет `admin.example.com` и
+> `pma.example.com` — для них будет создан самоподписанный, а для сайтов можно загрузить
+> свой сертификат во вкладке «SSL» панели.
+
+---
+
+## 3. Установка панели H4CK3R
+
+### 3.1. Код панели
+
+```bash
+sudo rm -rf /var/www/html/panel
+sudo git clone <URL-репозитория-панели> /var/www/html/panel
+sudo rm -rf /var/www/html/panel/.git     # .git не должен быть доступен по HTTP
+ls -la /var/www/html/panel
+```
+
+Должны быть `.htaccess`, `index.php`, `install.php`, `setup.sh`, `backend/`, `frontend/`,
+`README.md`, `DEPLOY.md`. Если git недоступен, распакуйте архив панели в `/var/www/html/panel`
+(без верхней папки) или используйте `tar`/`unzip`.
+
+### 3.2. Каталоги и права
+
+```bash
+sudo mkdir -p /var/www/html/user_sites /var/www/html/backups
+sudo chown -R www-data:www-data /var/www/html/user_sites /var/www/html/backups
+sudo chmod 750 /var/www/html/user_sites /var/www/html/backups
+
 sudo chown -R root:www-data /var/www/html/panel
 sudo find /var/www/html/panel -type d -exec chmod 755 {} \;
 sudo find /var/www/html/panel -type f -exec chmod 644 {} \;
 
-sudo chown -R www-data:www-data \
-  /var/www/html/panel/backend/config \
-  /var/www/html/panel/storage
-
+sudo mkdir -p /var/www/html/panel/storage/logs /var/www/html/panel/storage/tmp /var/www/html/panel/storage/certs
+sudo chown -R www-data:www-data /var/www/html/panel/backend/config /var/www/html/panel/storage
 sudo chmod 750 /var/www/html/panel/backend/config /var/www/html/panel/storage
-sudo chmod 750 /var/www/html/panel/storage/logs /var/www/html/panel/storage/tmp
-
-sudo chown -R www-data:www-data /var/www/html/user_sites /var/www/html/backups
-sudo chmod 750 /var/www/html/user_sites /var/www/html/backups
-
-# каталог пользовательских SSL-сертификатов сайтов (fullchain.pem + privkey.pem)
-sudo mkdir -p /var/www/html/panel/storage/certs
-sudo chown -R www-data:www-data /var/www/html/panel/storage/certs
-sudo chmod 750 /var/www/html/panel/storage/certs
+sudo chmod 750 /var/www/html/panel/storage/logs /var/www/html/panel/storage/tmp /var/www/html/panel/storage/certs
 ```
 
 Сертификаты сайтов загружаются в панели на вкладке «SSL» настроек сайта и хранятся
 в `/var/www/html/panel/storage/certs/<site>/` (`fullchain.pem`, `privkey.pem`).
 `panel-ops` под root читает их и добавляет в vhost блок `*:443`. Каталог закрыт от
 веб-доступа правилом `.htaccess`; если используете Nginx — закройте `/storage` и
-`/backend` в конфиге (см. раздел 5).
+`/backend` в конфиге (см. раздел 6).
 
-Файлы, созданные установщиком (`config.local.php`, `install.lock`), должны иметь права
-`0640` и владельца `www-data`.
+### 3.3. Разрешить `.htaccess` (критично)
 
-### 2.4. База данных панели
-
-```bash
-sudo mariadb
-```
-
-```sql
-CREATE DATABASE panel_auth
-  CHARACTER SET utf8mb4
-  COLLATE utf8mb4_unicode_ci;
-
-CREATE USER 'panel_user'@'localhost' IDENTIFIED BY 'СЛОЖНЫЙ_ПАРОЛЬ_1';
-GRANT ALL PRIVILEGES ON panel_auth.* TO 'panel_user'@'localhost';
-
--- Отдельный пользователь для создания БД сайтов.
-CREATE USER 'panel_provision'@'localhost' IDENTIFIED BY 'СЛОЖНЫЙ_ПАРОЛЬ_2';
-GRANT CREATE ON *.* TO 'panel_provision'@'localhost';
-GRANT CREATE USER ON *.* TO 'panel_provision'@'localhost';
-GRANT ALL PRIVILEGES ON `site\_%`.* TO 'panel_provision'@'localhost' WITH GRANT OPTION;
-
-FLUSH PRIVILEGES;
-```
-
-`panel_provision` нужен только если в панели включено создание баз данных для сайтов.
-Он не должен иметь прав на `panel_auth` или другие системные базы.
-
-Если панель ставится на тот же сервер, MariaDB должна слушать только localhost:
-
-```ini
-# /etc/mysql/mariadb.conf.d/50-server.cnf
-bind-address = 127.0.0.1
-```
+`.htaccess` панели закрывает `backend/`, `storage/`, `logs/`, `backups/`, `.log`, `.key`,
+`config.local.php` и делает rewrite. При `AllowOverride None` (дефолт Ubuntu) он игнорируется,
+и конфиг с паролями БД будет доступен из веба.
 
 ```bash
-sudo systemctl restart mariadb
-```
-
-### 2.5. Виртуальный хост панели
-
-Создайте `/etc/apache2/sites-available/panel.conf`:
-
-```apache
-<VirtualHost *:80>
-    ServerName admin.example.com
-    ServerAlias panel.example.com
-    DocumentRoot /var/www/html/panel
-
-    <Directory /var/www/html/panel>
-        Options -Indexes +FollowSymLinks
-        AllowOverride All
-        Require all granted
-    </Directory>
-
-    ErrorLog ${APACHE_LOG_DIR}/panel-error.log
-    CustomLog ${APACHE_LOG_DIR}/panel-access.log combined
-</VirtualHost>
-```
-
-Если сертификат уже получен (см. раздел 4), добавьте HTTPS-блок:
-
-```apache
-<VirtualHost *:443>
-    ServerName admin.example.com
-    ServerAlias panel.example.com
-    DocumentRoot /var/www/html/panel
-
-    SSLEngine on
-    SSLCertificateFile      /etc/letsencrypt/live/example.com/fullchain.pem
-    SSLCertificateKeyFile   /etc/letsencrypt/live/example.com/privkey.pem
-
-    <Directory /var/www/html/panel>
-        Options -Indexes +FollowSymLinks
-        AllowOverride All
-        Require all granted
-    </Directory>
-
-    ErrorLog ${APACHE_LOG_DIR}/panel-ssl-error.log
-    CustomLog ${APACHE_LOG_DIR}/panel-ssl-access.log combined
-</VirtualHost>
-```
-
-Основной домен больше не привязан к панели: на `admin.example.com` открывается вход в панель,
-а основной домен (например, `example.com`) вы добавляете к созданному сайту во вкладке
-«Домены» — панель создаст для него отдельный vhost (`/etc/apache2/sites-available/example.com.conf`).
-
-Vhost'ы панели и phpMyAdmin (`panel.conf`, `pma.conf`) установщик создаёт автоматически при
-включённой галочке «Управлять Apache» (phpMyAdmin ищется в `/var/www/html/phpmyadmin`).
-Пересоздать их можно командой:
-
-```bash
-sudo /var/www/html/panel/backend/bin/panel-ops panel-vhosts-install
-```
-
-Включите сайт и проверьте конфигурацию:
-
-```bash
-sudo a2ensite panel.conf
+sudo tee /etc/apache2/conf-available/panel.conf > /dev/null <<'EOF'
+<Directory /var/www/html/panel>
+    Options -Indexes +FollowSymLinks
+    AllowOverride All
+    Require all granted
+</Directory>
+EOF
+sudo a2enconf panel
 sudo apachectl configtest
 sudo systemctl reload apache2
 ```
 
-### 2.6. Sudoers для управления vhost-ами
+### 3.4. `setup.sh`, sudoers и helper `panel-ops`
 
-Быстрый вариант для всего сразу (права, sudoers, systemd-override для Ubuntu 26.04,
-фиксация прав после установки):
+Скрипт от root настраивает права, sudoers для `panel-ops` (разрешает `www-data` без пароля
+запускать `backend/bin/panel-ops`, который управляет vhost-ами Apache), hardening Apache и
+systemd drop-in. Сначала посмотрите:
+
+```bash
+less /var/www/html/panel/setup.sh
+less /var/www/html/panel/backend/bin/panel-ops
+```
+
+Затем запустите:
 
 ```bash
 sudo bash /var/www/html/panel/setup.sh
 ```
 
 Скрипт идемпотентен: его можно запускать повторно после обновления файлов — он не
-трогает `config.local.php` и базы данных. Ниже — что он делает вручную.
+трогает `config.local.php` и базы данных.
 
-Панель создаёт и удаляет vhost-ы через `backend/bin/panel-ops`. Скрипт запускается от
-`www-data` через `sudo -n`, поэтому ему нужен ровно один разрешённый файл.
+Проверка helper-а:
+
+```bash
+sudo -u www-data sudo -n /var/www/html/panel/backend/bin/panel-ops reload
+# ожидается: OK
+```
+
+Что именно делает `setup.sh` (можно настроить вручную):
 
 ```bash
 sudo chown root:root /var/www/html/panel/backend/bin/panel-ops
@@ -265,14 +383,6 @@ EOF
 sudo chmod 0440 /etc/sudoers.d/panel-ops
 sudo visudo -cf /etc/sudoers.d/panel-ops
 ```
-
-Проверка:
-
-```bash
-sudo -u www-data sudo -n /var/www/html/panel/backend/bin/panel-ops reload
-```
-
-Ожидаемый вывод: `OK`.
 
 > **Ubuntu 26.04+ (важно).** Юнит `apache2.service` в этой версии содержит
 > `InaccessiblePaths=-/etc/sudoers` и `InaccessiblePaths=-/etc/sudoers.d`, поэтому
@@ -301,10 +411,9 @@ sudo -u www-data sudo -n /var/www/html/panel/backend/bin/panel-ops reload
 > sudo systemctl daemon-reload
 > sudo systemctl restart apache2
 > ```
-> После этого проверка `sudo -u www-data sudo -n ... reload` должна выводить `OK`
-> и для classic `sudo.ws`, и для `sudo-rs`. Панель автоматически предпочитает classic
-> sudo `/usr/bin/sudo.ws`, если он установлен; путь можно задать явно в
-> `config.local.php`: `'apache' => ['sudo_path' => '/usr/bin/sudo.ws']`.
+> После этого проверка `sudo -u www-data sudo -n ... reload` должна выводить `OK`.
+> Панель автоматически предпочитает classic sudo `/usr/bin/sudo.ws`, если он установлен;
+> путь можно задать явно в `config.local.php`: `'apache' => ['sudo_path' => '/usr/bin/sudo.ws']`.
 
 Важно:
 
@@ -312,87 +421,155 @@ sudo -u www-data sudo -n /var/www/html/panel/backend/bin/panel-ops reload
 - `panel-ops` и его родительские каталоги не должны быть доступны на запись `www-data`;
 - не добавляйте в sudoers `php`, `a2ensite`, `systemctl` или `apachectl` — только helper.
 
-### 2.7. Установщик
+### 3.5. Временный vhost для установщика
 
-1. Сгенерируйте одноразовый ключ:
+`setup.sh` заменяет `000-default.conf` на catch-all редирект HTTP→HTTPS, поэтому для входа в
+установщик до его запуска создайте минимальный HTTP-vhost для домена админки. После установки
+установщик сам заменит его на полноценный `panel.conf` с HTTPS:
+
+```bash
+sudo tee /etc/apache2/sites-available/panel.conf > /dev/null <<'EOF'
+<VirtualHost *:80>
+    ServerName admin.example.com
+    DocumentRoot /var/www/html/panel
+    <Directory /var/www/html/panel>
+        Options -Indexes +FollowSymLinks
+        AllowOverride All
+        Require all granted
+    </Directory>
+</VirtualHost>
+EOF
+sudo a2ensite panel.conf
+sudo apachectl configtest
+sudo systemctl reload apache2
+```
+
+Если ранее был включён дефолтный сайт `000-default.conf` — его можно отключить
+(`sudo a2dissite 000-default.conf`).
+
+### 3.6. Ключ установщика и прохождение установщика
+
+1. Сгенерируйте одноразовый ключ и запишите его в файл (владелец — `www-data`):
 
    ```bash
    KEY=$(php -r "echo bin2hex(random_bytes(16));")
-   echo "$KEY"
-   ```
-
-2. Запишите его в файл (владелец — `www-data`):
-
-   ```bash
+   echo "Ключ: $KEY"
    echo "$KEY" | sudo -u www-data tee /var/www/html/panel/backend/config/install.key >/dev/null
    sudo chmod 640 /var/www/html/panel/backend/config/install.key
    ```
 
-3. Откройте в браузере:
+2. Откройте в браузере:
 
    ```text
-   https://admin.example.com/install.php?key=ВАШ_КЛЮЧ
+   http://admin.example.com/install.php?key=ВАШ_КЛЮЧ
    ```
 
-4. Заполните форму:
+3. Заполните форму:
 
-   - хост, порт, имя БД и пользователь `panel_user`;
-   - если база и пользователь уже созданы вручную — снимите галочку
-     «Создать базу и пользователя автоматически»;
-   - privileged-пользователь `panel_provision` — только если включено создание БД сайтов;
-   - основной домен `example.com`, домен админки `admin.example.com`,
-     phpMyAdmin — по желанию;
+   - хост `localhost` (или `127.0.0.1`), порт `3306`, БД `panel_auth`, пользователь `panel_user`
+     и его пароль (или снимите галочку «создать автоматически», если создали вручную);
+   - при необходимости — `panel_provision` для создания БД сайтов;
+   - домен админки: `admin.example.com` (из него выводится зона поддоменов сайтов `example.com`);
+   - phpMyAdmin: `pma.example.com`;
    - каталоги: `/var/www/html/user_sites` и `/var/www/html/backups`;
-   - галочка «Управлять Apache» — после настройки sudoers;
+   - галочка «Управлять Apache» — после успешного `setup.sh`;
    - логин и пароль администратора (минимум 10 символов).
 
-5. После успешной установки закройте конфиг от записи веб-сервером. Helper
-   `panel-ops` запускается от root и подключает `config.local.php`, поэтому этот
-   файл и каталог `backend/config` не должны быть доступны `www-data` на запись:
+4. После установки установщик сам:
+
+   - фиксирует права на `backend/config`;
+   - создаёт `panel.conf` (заменяет временный vhost на HTTP + HTTPS с сертификатом) и `pma.conf`
+     (phpMyAdmin, HTTP + HTTPS) — с доверенным сертификатом из раздела 2.6 или с автоматически
+     сгенерированным самоподписанным;
+   - перезагружает Apache. Результат показывается на финальном экране установщика.
+
+   Пересоздать vhost'ы панели и phpMyAdmin вручную:
 
    ```bash
-   sudo rm /var/www/html/panel/install.php
-   sudo rm -f /var/www/html/panel/backend/config/install.key
-
-   sudo chown root:www-data /var/www/html/panel/backend/config \
-     /var/www/html/panel/backend/config/config.php \
-     /var/www/html/panel/backend/config/config.local.php \
-     /var/www/html/panel/backend/config/install.lock
-   sudo chmod 750 /var/www/html/panel/backend/config
-   sudo chmod 640 /var/www/html/panel/backend/config/config.local.php \
-     /var/www/html/panel/backend/config/install.lock
+   sudo /var/www/html/panel/backend/bin/panel-ops panel-vhosts-install
    ```
 
-   `install.lock` удалять не нужно: он блокирует повторный запуск установщика.
-   Если установщик понадобится снова, временно верните `backend/config` владельца
-   `www-data` (или выполните установку через CLI), восстановите `install.php` из
-   резервной копии и повторите процедуру.
+   Если helper пишет «panel: vhost уже настроен в …» — значит `ServerName` этого домена уже есть
+   в другом конфиге Apache; уберите дубль или оставьте существующий vhost.
 
-6. Войдите:
+### 3.7. Закройте установщик и зафиксируйте права
 
-   ```text
-   https://admin.example.com/frontend/admin/login.php
-   ```
+```bash
+sudo rm -f /var/www/html/panel/install.php /var/www/html/panel/backend/config/install.key
+sudo chown root:www-data /var/www/html/panel/backend/config \
+  /var/www/html/panel/backend/config/config.php \
+  /var/www/html/panel/backend/config/config.local.php \
+  /var/www/html/panel/backend/config/install.lock
+sudo chmod 750 /var/www/html/panel/backend/config
+sudo chmod 640 /var/www/html/panel/backend/config/config.local.php \
+  /var/www/html/panel/backend/config/install.lock
+```
 
-### 2.8. Проверка
+`install.lock` удалять не нужно: он блокирует повторный запуск установщика. Если установщик
+понадобится снова, временно верните `backend/config` владельца `www-data`, восстановите
+`install.php` из резервной копии и повторите процедуру.
 
-- Dashboard открывается, графики и часы работают;
-- создаётся тестовый сайт `demo` → файлы появляются в
-  `/var/www/html/user_sites/<admin>/sites/demo/`;
-- vhost `/etc/apache2/sites-available/demo.conf` создан и включён;
-- `https://demo.example.com` открывается;
-- создаётся и удаляется тестовая БД;
-- удаление сайта перемещает каталог в `/var/www/html/backups/`;
-- в `storage/logs/panel.log` нет ошибок.
+Вход в панель:
+
+```text
+https://admin.example.com/
+```
+
+или `https://admin.example.com/frontend/admin/login.php`.
+
+### 3.8. Проверка после установки
+
+```bash
+apache2 -v
+php -v
+mysql -V
+systemctl status apache2 mysql --no-pager
+ss -tlnp | grep -E ':80|:443|:3306'
+apachectl -S
+```
+
+Проверьте в браузере / с ПК:
+
+1. `https://admin.example.com/` — вход в панель; сертификат зелёный (если использовали
+   доверенный) либо предупреждение самоподписанного.
+2. `https://pma.example.com/` — форма входа phpMyAdmin.
+3. Dashboard открывается, графики и часы работают.
+4. Создайте тестовый сайт `demo` → файлы появятся в
+   `/var/www/html/user_sites/<admin>/sites/demo/`, vhost — в
+   `/etc/apache2/sites-available/demo.conf`; откройте `https://demo.example.com`.
+5. Загрузите файл в сайт через файловый менеджер (мультивыбор или drag-and-drop).
+6. Создайте и удалите тестовую БД; при удалении сайта каталог переедет в
+   `/var/www/html/backups/`.
+7. `tail -n 30 /var/www/html/panel/storage/logs/panel.log` — без ошибок.
+
+### 3.9. Основной домен и сайты панели
+
+- Панель работает только на домене админки (`admin.example.com`); на остальных хостах корень
+  панели перенаправляет на него.
+- Создайте сайт в панели (например, `demo`) → он получит поддомен `demo.example.com` и папку
+  `/var/www/html/user_sites/<логин>/sites/demo`.
+- Чтобы привязать основной домен `example.com` (или любой другой) к сайту: откройте сайт →
+  вкладка «Домены» → добавьте `example.com` и при необходимости `www.example.com`. Панель создаст
+  отдельный vhost с `DocumentRoot` на папку сайта (с алиасом `www`); домены `admin.example.com` и
+  `pma.example.com` к сайтам привязать нельзя.
+- Пользовательские сайты получают HTTPS из общего сертификата/wildcard или из сертификата,
+  загруженного во вкладке «SSL» сайта.
 
 ---
 
-## 3. Настройка PHP
+## 4. Настройка PHP
 
 Панель загружает файлы до 64 МБ, поэтому лимиты PHP должны быть выше.
 
-Для `mod_php` это уже задано в `.htaccess` панели. Для PHP-FPM создайте
-`/etc/php/8.3/fpm/conf.d/99-panel.ini`:
+Для `mod_php` это уже задано в `.htaccess` панели. Для PHP-FPM установите и настройте:
+
+```bash
+sudo apt install -y php8.4-fpm libapache2-mod-fcgid
+sudo a2enmod proxy_fcgi setenvif
+sudo a2enconf php8.4-fpm
+```
+
+Создайте `/etc/php/8.4/fpm/conf.d/99-panel.ini`:
 
 ```ini
 upload_max_filesize = 100M
@@ -402,7 +579,7 @@ memory_limit = 256M
 ```
 
 ```bash
-sudo systemctl restart php8.3-fpm
+sudo systemctl restart php8.4-fpm
 sudo systemctl reload apache2
 ```
 
@@ -412,9 +589,9 @@ sudo systemctl reload apache2
 
 ---
 
-## 4. DNS и TLS
+## 5. TLS и DNS для сайтов
 
-### 4.1. Wildcard-сертификат
+### 5.1. Wildcard-сертификат
 
 Для сайтов вида `demo.example.com` удобен один wildcard-сертификат. HTTP-01 не выдаёт
 wildcard, поэтому используется DNS-01:
@@ -453,16 +630,31 @@ Certbot попросит создать TXT-запись `_acme-challenge.exampl
 sudo certbot renew --deploy-hook "systemctl reload apache2"
 ```
 
-### 4.2. Если wildcard-сертификата нет
+### 5.2. Если wildcard-сертификата нет
 
 Поставьте `'ssl' => false` в секции `apache` — сайты будут создаваться только с HTTP.
-Не оставляйте `cert_path`/`key_path` пустыми при `ssl => true`: helper просто не добавит
-HTTPS-блок, и сайт останется на HTTP.
+При `ssl => true` и пустых `cert_path`/`key_path` helper ищет wildcard-сертификат сам
+(`/etc/ssl/certs/<зона>.crt` + `/etc/ssl/private/<зона>.key`, Let's Encrypt); если не находит,
+vhost'ы сайтов создаются без HTTPS-блока, а для панели и phpMyAdmin генерируется
+самоподписанный сертификат.
 
-### 4.3. HTTPS для панели
+### 5.3. HTTPS для панели и phpMyAdmin
 
-Используйте тот же wildcard-сертификат в vhost панели (раздел 2.5). После проверки
-HTTPS можно включить HSTS:
+Установщик и `panel-ops panel-vhosts-install` добавляют HTTPS в `panel.conf` и `pma.conf`
+автоматически: берут сертификат из `apache.cert_path/key_path` или из типовых путей,
+а при их отсутствии создают самоподписанный для доменов панели и phpMyAdmin
+(`storage/certs/panel-selfsigned/fullchain.pem` и `privkey.pem`).
+
+Чтобы использовать доверенный сертификат провайдера (например, wildcard `*.example.com`),
+положите полную цепочку в `/etc/ssl/certs/example.com.crt` и ключ в
+`/etc/ssl/private/example.com.key` (или укажите эти пути в `apache.cert_path`/`apache.key_path`
+в `config.local.php`), затем перезапустите:
+
+```bash
+sudo /var/www/html/panel/backend/bin/panel-ops panel-vhosts-install
+```
+
+После проверки HTTPS можно включить HSTS:
 
 ```apache
 Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -472,7 +664,7 @@ Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains
 
 ---
 
-## 5. Nginx (альтернатива Apache)
+## 6. Nginx (альтернатива Apache)
 
 Автоматическое создание vhost-ов в панели реализовано для Apache. При Nginx:
 
@@ -510,7 +702,7 @@ server {
 
     location ~ \.php$ {
         include snippets/fastcgi-php.conf;
-        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
+        fastcgi_pass unix:/run/php/php8.4-fpm.sock;
     }
 
     client_max_body_size 100m;
@@ -533,7 +725,7 @@ server {
 
     location ~ \.php$ {
         include snippets/fastcgi-php.conf;
-        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
+        fastcgi_pass unix:/run/php/php8.4-fpm.sock;
     }
 }
 ```
@@ -552,9 +744,9 @@ Nginx игнорирует `.htaccess`, поэтому правила безоп
 
 ---
 
-## 6. Обслуживание
+## 7. Обслуживание
 
-### 6.1. Логи
+### 7.1. Логи
 
 - `storage/logs/panel.log` — действия пользователей и ошибки панели;
 - `storage/logs/php_errors.log` — ошибки PHP;
@@ -576,7 +768,7 @@ Nginx игнорирует `.htaccess`, поэтому правила безоп
 }
 ```
 
-### 6.2. Резервное копирование
+### 7.2. Резервное копирование
 
 Панель хранит только метаданные. Отдельно копируйте:
 
@@ -619,24 +811,29 @@ find /var/backups/panel -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf 
 Добавьте задание в cron и обязательно проверяйте восстановление на тестовом сервере.
 Пароль `panel_backup` храните в защищённом файле, а не в истории shell.
 
-### 6.3. Обновления
+### 7.3. Обновления
 
 ```bash
 sudo apt update
 sudo apt upgrade
-sudo systemctl restart apache2 php8.3-fpm mariadb
+sudo systemctl restart apache2 php8.4-fpm mysql
 ```
+
+(Для MariaDB — `mariadb` вместо `mysql`; если PHP-FPM не используется, сервис `php8.4-fpm`
+можно не указывать.)
 
 Перед обновлением панели:
 
 1. Сделайте бэкап `panel_auth`, `user_sites` и `config.local.php`.
 2. Скопируйте новые файлы, не перезаписывая `config.local.php`, `install.lock`,
    `storage/logs` и пользовательские сайты.
-3. Проверьте `https://admin.example.com/` и создание/удаление тестового сайта.
+3. Выполните `sudo bash /var/www/html/panel/setup.sh` (идемпотентен) и при необходимости
+   `sudo /var/www/html/panel/backend/bin/panel-ops panel-vhosts-install`.
+4. Проверьте `https://admin.example.com/` и создание/удаление тестового сайта.
 
 ---
 
-## 7. Безопасность
+## 8. Безопасность
 
 - [ ] Панель доступна только по HTTPS; HTTP перенаправляется на HTTPS.
 - [ ] `install.php` удалён после установки, `install.key` удалён.
@@ -645,12 +842,14 @@ sudo systemctl restart apache2 php8.3-fpm mariadb
 - [ ] `backend/`, `storage/`, `logs/`, `backups/` закрыты правилами веб-сервера.
 - [ ] `panel-ops` принадлежит root, `0750`, в sudoers только точный путь.
 - [ ] У `panel_user` нет прав на другие базы; `panel_provision` ограничен `site\_%`.
-- [ ] MariaDB слушает `127.0.0.1`, наружу открыты только 80/443 и SSH.
-- [ ] SSH: ключи вместо паролей, root-логин запрещён, fail2ban/UFW настроены.
-- [ ] Регулярно обновляются PHP, Apache/Nginx, MariaDB и панель.
+- [ ] MySQL слушает `127.0.0.1`, наружу открыты только 80/443 и SSH.
+- [ ] SSH: ключи вместо паролей, root-логин ограничен, fail2ban/UFW настроены.
+- [ ] Регулярно обновляются PHP, Apache/Nginx, MySQL/MariaDB и панель.
 - [ ] Настроены бэкапы и проверено восстановление.
 - [ ] Логи панели и веб-сервера просматриваются, есть ротация.
 - [ ] Пользователи панели получают минимальные лимиты сайтов и не имеют root-доступа.
+- [ ] phpMyAdmin ограничен по IP (по желанию): в конфиге Apache для `/var/www/html/phpmyadmin`
+      замените `Require all granted` на `Require ip 127.0.0.1 ВАШ_IP`.
 
 Пример UFW:
 
@@ -668,7 +867,7 @@ sudo ufw status
 
 ---
 
-## 8. Диагностика
+## 9. Диагностика
 
 ### Установщик отвечает 403
 
@@ -697,8 +896,8 @@ sudo ufw status
 - Убедитесь, что каталог сайта находится внутри `paths.sites`: helper откажется
   работать с путём вне этого каталога.
 - Если helper пишет `Config directory must not be writable...` или
-  `config.local.php must not be owned by www-data`, выполните команды из шага 5
-  раздела 2.7: после установки конфиг должен принадлежать root.
+  `config.local.php must not be owned by www-data`, выполните команды из раздела 3.7:
+  после установки конфиг должен принадлежать root.
 
 ### Не создаётся база данных сайта
 
@@ -719,9 +918,22 @@ sudo ufw status
 - Проверьте, что `cert_path` и `key_path` существуют и читаемы root.
 - Выполните `sudo apachectl configtest && sudo systemctl reload apache2`.
 
+### Типичные проблемы и решения
+
+| Симптом | Причина | Решение |
+|---|---|---|
+| phpMyAdmin: только логотип, в консоли 403 на `jquery.min.js` | Папка скопирована с симлинками (`cp -r`), ошибка AH00037 в `error.log` | Перекопировать с `cp -rL` (раздел 2.5) |
+| `ERR_SSL_PROTOCOL_ERROR` | Apache не слушает 443 / нет `mod_ssl` / DNS не на IP / порт закрыт | `ss -tlnp \| grep :443`, `apachectl -M \| grep ssl`, `dig +short example.com`, открыть 443 в фаерволе |
+| 403 на `README.md`/`backend/...` не срабатывает (файлы открываются) | `AllowOverride None` — `.htaccess` игнорируется | Раздел 3.3: `<Directory /var/www/html/panel>` с `AllowOverride All` |
+| `panel-vhosts-install` пишет «vhost уже настроен в …» | `ServerName` домена уже есть в другом конфиге (например, старом объединённом) | Убрать дубль из старого файла или оставить его |
+| Браузер ругается на сертификат `admin.example.com` | Нет доверенного wildcard-сертификата, используется самоподписанный | Положить wildcard-сертификат в `/etc/ssl/certs/example.com.crt` + ключ в `/etc/ssl/private/example.com.key` и выполнить `panel-ops panel-vhosts-install` |
+| `PHP Warning pcre_match(): Allocation of JIT memory failed` | PCRE JIT в PHP 8.4 в виртуализации | Не критично; `sudo sed -i 's/^;*pcre.jit *=.*/pcre.jit=0/' /etc/php/8.4/apache2/php.ini && sudo systemctl restart apache2` |
+| `mysql: Access denied for user 'root'@'localhost'` | root переведён на пароль (или наоборот) | `sudo mysql` при `auth_socket`; после смены на пароль — `mysql -u root -p` |
+| `scp: C:Users... command not found` | Команда Windows запущена на сервере | Запускать `scp` в PowerShell на ПК, не на сервере |
+
 ---
 
-## 9. Удаление
+## 10. Удаление
 
 1. Сделайте резервную копию.
 2. Снимите vhost-ы сайтов и панели:
@@ -751,11 +963,11 @@ sudo ufw status
 
 ---
 
-## 10. Структура проекта
+## 11. Структура проекта
 
 ```text
 test/
-├── index.php                  # вход: портфолио + редирект админа
+├── index.php                  # корень: вход в панель на домене админки, редирект на него
 ├── install.php                # одноразовый установщик (удалить после установки)
 ├── .htaccess                  # защита Apache и rewrite
 ├── backend/

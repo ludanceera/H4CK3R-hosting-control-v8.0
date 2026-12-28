@@ -212,6 +212,108 @@ function locatePmaPath(array $argv): ?string
     return null;
 }
 
+function certCoversHosts(string $certFile, array $hosts): bool
+{
+    if (!is_file($certFile)) {
+        return false;
+    }
+    foreach ($hosts as $host) {
+        [$code, $output] = run('openssl x509 -in ' . escapeshellarg($certFile) . ' -noout -checkhost ' . escapeshellarg($host));
+        if ($code !== 0 || !str_contains($output, 'does match')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function generateSelfSignedCert(string $dir, array $hosts, ?string &$error = null): ?array
+{
+    $hosts = array_values(array_unique(array_filter(array_map('trim', $hosts))));
+    if (!$hosts) {
+        $error = 'не заданы домены';
+        return null;
+    }
+    if (!is_dir($dir) && !@mkdir($dir, 0750, true)) {
+        $error = 'не удалось создать каталог ' . $dir;
+        return null;
+    }
+
+    $certFile = rtrim($dir, '/\\') . '/fullchain.pem';
+    $keyFile = rtrim($dir, '/\\') . '/privkey.pem';
+    $tmpCert = rtrim($dir, '/\\') . '/.fullchain.tmp';
+    $tmpKey = rtrim($dir, '/\\') . '/.privkey.tmp';
+    @unlink($tmpCert);
+    @unlink($tmpKey);
+
+    $san = implode(',', array_map(static fn (string $host): string => 'DNS:' . $host, $hosts));
+    $cmd = 'openssl req -x509 -nodes -newkey rsa:2048 -days 825'
+        . ' -keyout ' . escapeshellarg($tmpKey)
+        . ' -out ' . escapeshellarg($tmpCert)
+        . ' -subj ' . escapeshellarg('/CN=' . $hosts[0])
+        . ' -addext ' . escapeshellarg('subjectAltName=' . $san)
+        . ' -addext ' . escapeshellarg('basicConstraints=critical,CA:FALSE')
+        . ' -addext ' . escapeshellarg('keyUsage=critical,digitalSignature,keyEncipherment')
+        . ' -addext ' . escapeshellarg('extendedKeyUsage=serverAuth');
+    [$code, $output] = run($cmd);
+    if ($code !== 0 || !is_file($tmpCert) || !is_file($tmpKey)) {
+        @unlink($tmpCert);
+        @unlink($tmpKey);
+        $error = 'openssl: ' . ($output !== '' ? $output : 'ошибка генерации');
+        return null;
+    }
+
+    @chmod($tmpKey, 0600);
+    @chmod($tmpCert, 0644);
+    if (!@rename($tmpKey, $keyFile) || !@rename($tmpCert, $certFile)) {
+        @unlink($tmpKey);
+        @unlink($tmpCert);
+        $error = 'не удалось сохранить сертификат в ' . $dir;
+        return null;
+    }
+    @chown($keyFile, 'root');
+    @chgrp($keyFile, 'www-data');
+    @chmod($keyFile, 0640);
+    @chmod($certFile, 0644);
+
+    return ['cert' => $certFile, 'key' => $keyFile];
+}
+
+function ensurePanelSsl(array $apache, string $certsRoot, string $zoneDomain, array $domains, array &$notes): ?array
+{
+    if (empty($apache['ssl'])) {
+        return null;
+    }
+    $domains = array_values(array_unique(array_filter($domains)));
+    if (!$domains) {
+        return null;
+    }
+
+    // 1. Сертификат из конфига (cert_path/key_path) или автопоиск wildcard-сертификата.
+    $existing = resolveGlobalSsl($apache, $certsRoot, $zoneDomain);
+    if ($existing !== null && certCoversHosts($existing['cert'], $domains)) {
+        $notes[] = 'SSL: используется сертификат ' . $existing['cert'];
+        return $existing;
+    }
+
+    // 2. Ранее сгенерированный самоподписанный сертификат панели, если он покрывает домены.
+    $dir = rtrim($certsRoot, '/\\') . '/panel-selfsigned';
+    $local = ['cert' => $dir . '/fullchain.pem', 'key' => $dir . '/privkey.pem'];
+    if (is_file($local['cert']) && is_file($local['key']) && certCoversHosts($local['cert'], $domains)) {
+        $notes[] = 'SSL: используется самоподписанный сертификат ' . $local['cert'];
+        return $local;
+    }
+
+    // 3. Генерируем самоподписанный сертификат под домены панели и phpMyAdmin.
+    $error = null;
+    $generated = generateSelfSignedCert($dir, $domains, $error);
+    if ($generated !== null) {
+        $notes[] = 'SSL: создан самоподписанный сертификат для ' . implode(', ', $domains) . ' (' . $generated['cert'] . ')';
+        return $generated;
+    }
+    $notes[] = 'SSL: не удалось подготовить сертификат — ' . ($error ?? 'неизвестная ошибка') . '; vhost создан без HTTPS';
+    return null;
+}
+
 function buildVhost(
     string $domain,
     string $sitePath,
@@ -370,8 +472,11 @@ if ($command === 'panel-vhosts-install') {
         fail('Panel root not found');
     }
 
-    $toCreate = [];
     $notes = [];
+    $createPanel = false;
+    $createPma = false;
+    $pmaPath = null;
+    $pmaDomain = strtolower(trim((string) ($config['domains']['pma'] ?? ''), '.'));
 
     if ($adminDomain === '') {
         $notes[] = 'panel: пропущено — не задан domains.admin';
@@ -381,19 +486,10 @@ if ($command === 'panel-vhosts-install') {
         if ($existing !== null) {
             $notes[] = 'panel: vhost уже настроен в ' . basename($existing);
         } else {
-            $toCreate['panel'] = buildVhost(
-                $adminDomain,
-                $panelRoot,
-                'panel',
-                $logDir,
-                $serverAdmin,
-                $apache,
-                resolveGlobalSsl($apache, $certsRoot, $zoneDomain)
-            );
+            $createPanel = true;
         }
     }
 
-    $pmaDomain = strtolower(trim((string) ($config['domains']['pma'] ?? ''), '.'));
     if ($pmaDomain === '') {
         $notes[] = 'pma: пропущено — не задан domains.pma';
     } else {
@@ -406,17 +502,50 @@ if ($command === 'panel-vhosts-install') {
             if ($existing !== null) {
                 $notes[] = 'pma: vhost уже настроен в ' . basename($existing);
             } else {
-                $toCreate['pma'] = buildVhost(
-                    $pmaDomain,
-                    $pmaPath,
-                    'pma',
-                    $logDir,
-                    $serverAdmin,
-                    $apache,
-                    resolveGlobalSsl($apache, $certsRoot, $zoneDomain)
-                );
+                $createPma = true;
             }
         }
+    }
+
+    $sslDomains = [];
+    if ($createPanel) {
+        $sslDomains[] = $adminDomain;
+        if (!str_starts_with($adminDomain, 'www.')) {
+            $sslDomains[] = 'www.' . $adminDomain;
+        }
+    }
+    if ($createPma && $pmaDomain !== '') {
+        $sslDomains[] = $pmaDomain;
+        if (!str_starts_with($pmaDomain, 'www.')) {
+            $sslDomains[] = 'www.' . $pmaDomain;
+        }
+    }
+    $panelSsl = ($createPanel || $createPma)
+        ? ensurePanelSsl($apache, $certsRoot, $zoneDomain, $sslDomains, $notes)
+        : null;
+
+    $toCreate = [];
+    if ($createPanel) {
+        $toCreate['panel'] = buildVhost(
+            $adminDomain,
+            $panelRoot,
+            'panel',
+            $logDir,
+            $serverAdmin,
+            $apache,
+            $panelSsl
+        );
+    }
+    if ($createPma && $pmaPath !== null) {
+        $toCreate['pma'] = buildVhost(
+            $pmaDomain,
+            $pmaPath,
+            'pma',
+            $logDir,
+            $serverAdmin,
+            $apache,
+            $panelSsl
+        );
     }
 
     $created = [];
