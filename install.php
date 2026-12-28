@@ -73,6 +73,7 @@ $defaults = [
 $errors = [];
 $installed = false;
 $finalize = null;
+$vhostSetup = null;
 $form = $defaults;
 
 if (request_is_post()) {
@@ -336,6 +337,18 @@ if (request_is_post()) {
                 $code = 1;
                 @exec(escapeshellarg($sudoBin) . ' -n ' . escapeshellarg($helperPath) . ' finalize-config 2>&1', $out, $code);
                 $finalize = ['ok' => $code === 0, 'message' => trim(implode(' ', $out))];
+
+                // Vhost'ы панели (admin-домен) и phpMyAdmin (копия в /var/www/html).
+                if ($finalize['ok'] && !empty($local['apache']['enabled'])) {
+                    $out = [];
+                    $code = 1;
+                    @exec(escapeshellarg($sudoBin) . ' -n ' . escapeshellarg($helperPath) . ' panel-vhosts-install 2>&1', $out, $code);
+                    $vhostSetup = ['ok' => $code === 0, 'message' => trim(implode("\n", $out))];
+                } elseif ($finalize['ok']) {
+                    $vhostSetup = ['ok' => true, 'skipped' => true, 'message' => 'управление Apache отключено — vhost\'ы панели и pma не создавались.'];
+                } else {
+                    $vhostSetup = ['ok' => false, 'message' => 'vhost\'ы панели и pma не созданы: helper не получил права на backend/config (выполните setup.sh и затем: sudo ' . $helperPath . ' panel-vhosts-install).'];
+                }
             }
 
             $installed = true;
@@ -377,6 +390,15 @@ if (request_is_post()) {
                 <div class="info-row"><span>Панель</span><span class="mono"><?= escape($loginUrl) ?></span></div>
                 <div class="info-row"><span>База</span><span class="mono"><?= escape($form['db_name']) ?></span></div>
             </div>
+            <?php if (is_array($vhostSetup)): ?>
+                <div class="message <?= $vhostSetup['ok'] ? (empty($vhostSetup['skipped']) ? 'success' : 'info') : 'warning' ?>">
+                    <span class="message-mark"><?= $vhostSetup['ok'] ? 'i' : '!' ?></span>
+                    <span>
+                        <strong>Vhost'ы панели и phpMyAdmin</strong><br>
+                        <?= nl2br(escape($vhostSetup['message'])) ?>
+                    </span>
+                </div>
+            <?php endif; ?>
             <?php if (is_array($finalize) && !$finalize['ok']): ?>
                 <div class="message warning">
                     <span class="message-mark">!</span>

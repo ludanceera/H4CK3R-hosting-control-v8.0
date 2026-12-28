@@ -37,13 +37,6 @@ RewriteRule ^(logs|backups)(/|$) - [F,L]
     php_value memory_limit 256M
 </IfModule>
 
-# Файлы главной страницы из frontend/mainsite доступны и по корневым относительным
-# ссылкам (например, /style.css -> /frontend/mainsite/style.css).
-RewriteCond %{REQUEST_FILENAME} !-f
-RewriteCond %{REQUEST_FILENAME} !-d
-RewriteCond %{DOCUMENT_ROOT}/frontend/mainsite/$1 -f
-RewriteRule ^(.+)$ frontend/mainsite/$1 [L]
-
 # SPA/fallback на главный index.
 RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{REQUEST_FILENAME} !-d

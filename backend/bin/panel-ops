@@ -121,6 +121,34 @@ function reloadApache(string $service): void
     }
 }
 
+function resolveGlobalSsl(array $apache, string $certsRoot, string $zoneDomain): ?array
+{
+    if (empty($apache['ssl'])) {
+        return null;
+    }
+    $cert = (string) ($apache['cert_path'] ?? '');
+    $key = (string) ($apache['key_path'] ?? '');
+    if ($cert !== '' && $key !== '' && is_file($cert) && is_file($key)) {
+        return ['cert' => $cert, 'key' => $key];
+    }
+
+    // Автопоиск wildcard-сертификата в типовых местах.
+    if ($zoneDomain !== '') {
+        $candidates = [
+            ['/var/www/html/cert/' . $zoneDomain . '.crt', '/var/www/html/cert/' . $zoneDomain . '.key'],
+            ['/etc/ssl/certs/' . $zoneDomain . '.crt', '/etc/ssl/private/' . $zoneDomain . '.key'],
+            ['/etc/letsencrypt/live/' . $zoneDomain . '/fullchain.pem', '/etc/letsencrypt/live/' . $zoneDomain . '/privkey.pem'],
+            ['/etc/letsencrypt/live/' . $zoneDomain . '/cert.pem', '/etc/letsencrypt/live/' . $zoneDomain . '/privkey.pem'],
+        ];
+        foreach ($candidates as [$candidateCert, $candidateKey]) {
+            if (is_file($candidateCert) && is_file($candidateKey)) {
+                return ['cert' => $candidateCert, 'key' => $candidateKey];
+            }
+        }
+    }
+    return null;
+}
+
 function resolveSiteSsl(string $siteKey, array $apache, string $certsRoot, string $zoneDomain): ?array
 {
     if (!preg_match('/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/', $siteKey)) {
@@ -131,27 +159,54 @@ function resolveSiteSsl(string $siteKey, array $apache, string $certsRoot, strin
     if (is_file($siteCert) && is_file($siteKeyFile)) {
         return ['cert' => $siteCert, 'key' => $siteKeyFile];
     }
+    return resolveGlobalSsl($apache, $certsRoot, $zoneDomain);
+}
 
-    if (!empty($apache['ssl'])) {
-        $cert = (string) ($apache['cert_path'] ?? '');
-        $key = (string) ($apache['key_path'] ?? '');
-        if ($cert !== '' && $key !== '' && is_file($cert) && is_file($key)) {
-            return ['cert' => $cert, 'key' => $key];
+function vhostFileWithDomain(string $domain, string $sitesAvailable, string $sitesEnabled, ?string $excludeFile = null): ?string
+{
+    $excludeReal = $excludeFile !== null ? realpath($excludeFile) : false;
+    $files = array_merge(glob($sitesAvailable . '/*.conf') ?: [], glob($sitesEnabled . '/*.conf') ?: []);
+    $seen = [];
+    $pattern = '/^\s*ServerName\s+' . preg_quote($domain, '/') . '\s*$/mi';
+    foreach ($files as $file) {
+        $real = realpath($file);
+        if ($real === false || isset($seen[$real])) {
+            continue;
         }
+        $seen[$real] = true;
+        if ($excludeFile !== null && $real === $excludeReal) {
+            continue;
+        }
+        $content = @file_get_contents($real);
+        if ($content !== false && preg_match($pattern, $content)) {
+            return $real;
+        }
+    }
+    return null;
+}
 
-        // Автопоиск wildcard-сертификата в типовых местах.
-        if ($zoneDomain !== '') {
-            $candidates = [
-                ['/var/www/html/cert/' . $zoneDomain . '.crt', '/var/www/html/cert/' . $zoneDomain . '.key'],
-                ['/etc/ssl/certs/' . $zoneDomain . '.crt', '/etc/ssl/private/' . $zoneDomain . '.key'],
-                ['/etc/letsencrypt/live/' . $zoneDomain . '/fullchain.pem', '/etc/letsencrypt/live/' . $zoneDomain . '/privkey.pem'],
-                ['/etc/letsencrypt/live/' . $zoneDomain . '/cert.pem', '/etc/letsencrypt/live/' . $zoneDomain . '/privkey.pem'],
-            ];
-            foreach ($candidates as [$candidateCert, $candidateKey]) {
-                if (is_file($candidateCert) && is_file($candidateKey)) {
-                    return ['cert' => $candidateCert, 'key' => $candidateKey];
-                }
-            }
+function locatePmaPath(array $argv): ?string
+{
+    $explicit = trim((string) ($argv[2] ?? ''));
+    if ($explicit !== '' && is_dir($explicit) && is_file(rtrim($explicit, '/') . '/index.php')) {
+        return realpath($explicit) ?: rtrim($explicit, '/');
+    }
+
+    $webRoot = '/var/www/html';
+    foreach (['phpmyadmin', 'pma', 'phpMyAdmin', 'phpmyadmin5'] as $name) {
+        $dir = $webRoot . '/' . $name;
+        if (is_dir($dir) && is_file($dir . '/index.php')) {
+            return realpath($dir) ?: $dir;
+        }
+    }
+
+    // Любая другая папка в /var/www/html с признаками phpMyAdmin.
+    foreach (glob($webRoot . '/*', GLOB_ONLYDIR) ?: [] as $dir) {
+        if (!is_file($dir . '/index.php')) {
+            continue;
+        }
+        if (is_file($dir . '/config.inc.php') || is_dir($dir . '/libraries/classes')) {
+            return realpath($dir) ?: $dir;
         }
     }
     return null;
@@ -305,6 +360,113 @@ if ($command === 'domain-install' || $command === 'domain-remove') {
         $sitesEnabled,
         $service
     );
+    echo "OK\n";
+    exit(0);
+}
+
+if ($command === 'panel-vhosts-install') {
+    $panelRoot = realpath(dirname(__DIR__, 2));
+    if ($panelRoot === false || !is_dir($panelRoot)) {
+        fail('Panel root not found');
+    }
+
+    $toCreate = [];
+    $notes = [];
+
+    if ($adminDomain === '') {
+        $notes[] = 'panel: пропущено — не задан domains.admin';
+    } else {
+        $target = $sitesAvailable . '/panel.conf';
+        $existing = vhostFileWithDomain($adminDomain, $sitesAvailable, $sitesEnabled, $target);
+        if ($existing !== null) {
+            $notes[] = 'panel: vhost уже настроен в ' . basename($existing);
+        } else {
+            $toCreate['panel'] = buildVhost(
+                $adminDomain,
+                $panelRoot,
+                'panel',
+                $logDir,
+                $serverAdmin,
+                $apache,
+                resolveGlobalSsl($apache, $certsRoot, $zoneDomain)
+            );
+        }
+    }
+
+    $pmaDomain = strtolower(trim((string) ($config['domains']['pma'] ?? ''), '.'));
+    if ($pmaDomain === '') {
+        $notes[] = 'pma: пропущено — не задан domains.pma';
+    } else {
+        $pmaPath = locatePmaPath($argv);
+        if ($pmaPath === null) {
+            $notes[] = 'pma: пропущено — копия phpMyAdmin не найдена в /var/www/html';
+        } else {
+            $target = $sitesAvailable . '/pma.conf';
+            $existing = vhostFileWithDomain($pmaDomain, $sitesAvailable, $sitesEnabled, $target);
+            if ($existing !== null) {
+                $notes[] = 'pma: vhost уже настроен в ' . basename($existing);
+            } else {
+                $toCreate['pma'] = buildVhost(
+                    $pmaDomain,
+                    $pmaPath,
+                    'pma',
+                    $logDir,
+                    $serverAdmin,
+                    $apache,
+                    resolveGlobalSsl($apache, $certsRoot, $zoneDomain)
+                );
+            }
+        }
+    }
+
+    $created = [];
+    foreach ($toCreate as $fileBase => $content) {
+        $configFile = $sitesAvailable . '/' . $fileBase . '.conf';
+        $enabledFile = $sitesEnabled . '/' . $fileBase . '.conf';
+        $tmp = tempnam($sitesAvailable, '.panel-');
+        if ($tmp === false) {
+            fail('Cannot create temp file in sites-available');
+        }
+        if (file_put_contents($tmp, $content) === false) {
+            @unlink($tmp);
+            fail('Cannot write vhost');
+        }
+        chmod($tmp, 0644);
+        if (!rename($tmp, $configFile)) {
+            @unlink($tmp);
+            fail('Cannot install vhost');
+        }
+        if (is_file($enabledFile) && !is_link($enabledFile)) {
+            @unlink($enabledFile);
+        }
+        [$code, $output] = run('a2ensite ' . escapeshellarg($fileBase . '.conf'));
+        if ($code !== 0) {
+            disableSite($fileBase . '.conf', $sitesAvailable, $sitesEnabled);
+            foreach ($created as $prev) {
+                disableSite($prev . '.conf', $sitesAvailable, $sitesEnabled);
+            }
+            fail('a2ensite failed: ' . $output);
+        }
+        $created[] = $fileBase;
+        $notes[] = $fileBase . ': создан ' . $fileBase . '.conf';
+    }
+
+    if ($created) {
+        [$code, $output] = run('apachectl configtest');
+        if ($code !== 0) {
+            foreach ($created as $prev) {
+                disableSite($prev . '.conf', $sitesAvailable, $sitesEnabled);
+            }
+            fail('Apache configtest failed: ' . $output);
+        }
+        [$code, $output] = run('systemctl reload ' . escapeshellarg($service));
+        if ($code !== 0) {
+            fail('Apache reload failed: ' . $output);
+        }
+        $notes[] = 'Apache перезагружен';
+    }
+
+    echo implode("\n", $notes) . "\n";
     echo "OK\n";
     exit(0);
 }

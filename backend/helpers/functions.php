@@ -51,7 +51,7 @@ if (!function_exists('panel_base_path')) {
         }
 
         $script = str_replace('\\', '/', (string) ($_SERVER['SCRIPT_NAME'] ?? '/index.php'));
-        foreach (['/frontend/admin/', '/frontend/mainsite/'] as $marker) {
+        foreach (['/frontend/admin/'] as $marker) {
             $pos = strpos($script, $marker);
             if ($pos !== false) {
                 return rtrim(substr($script, 0, $pos), '/');

@@ -78,7 +78,6 @@ php -S 127.0.0.1:8080 -t test
 ```text
 backend/            конфиг, ядро, helper panel-ops
 frontend/admin/     интерфейс панели
-frontend/mainsite/  публичное портфолио
 install.php         одноразовый установщик
 storage/logs/       логи панели
 ```

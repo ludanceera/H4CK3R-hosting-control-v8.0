@@ -1,7 +1,7 @@
 # H4CK3R Panel — развёртывание на сервере
 
-Панель управления хостингом на PHP 8 + MySQL/MariaDB. Публичная часть (`frontend/mainsite`)
-работает как обычный сайт, админка — по адресу `/frontend/admin/`.
+Панель управления хостингом на PHP 8 + MySQL/MariaDB. Панель открывается на домене админки
+(`admin.<домен>`), пользовательские сайты — на своих поддоменах и привязанных доменах.
 
 Документ описывает production-установку на Linux (пример — Ubuntu 24.04 + Apache 2.4 +
 MariaDB), ручную настройку Nginx, TLS, sudoers для управления vhost-ами, резервное
@@ -219,40 +219,17 @@ sudo systemctl restart mariadb
 </VirtualHost>
 ```
 
-Публичная часть может жить на основном домене. Два варианта:
+Основной домен больше не привязан к панели: на `admin.example.com` открывается вход в панель,
+а основной домен (например, `example.com`) вы добавляете к созданному сайту во вкладке
+«Домены» — панель создаст для него отдельный vhost (`/etc/apache2/sites-available/example.com.conf`).
 
-**Вариант A — один DocumentRoot на всё** (проще):
+Vhost'ы панели и phpMyAdmin (`panel.conf`, `pma.conf`) установщик создаёт автоматически при
+включённой галочке «Управлять Apache» (phpMyAdmin ищется в `/var/www/html/phpmyadmin`).
+Пересоздать их можно командой:
 
-```apache
-<VirtualHost *:443>
-    ServerName example.com
-    DocumentRoot /var/www/html/panel
-    # ... SSL и Directory как выше ...
-</VirtualHost>
+```bash
+sudo /var/www/html/panel/backend/bin/panel-ops panel-vhosts-install
 ```
-
-Тогда `https://example.com/` отдаёт портфолио из `frontend/mainsite`, а админка доступна
-по `https://example.com/frontend/admin/`. Для дополнительной защиты можно запретить
-`frontend/admin` на основном домене и оставить его только на `admin.example.com`:
-
-```apache
-<Directory /var/www/html/panel/frontend/admin>
-    Require all denied
-</Directory>
-```
-
-Этот блок добавляется только в vhost основного домена, не в vhost админки.
-
-> Если и основной домен, и `admin.example.com` открывают портфолио, проверьте:
-> vhost панели включён (`a2ensite panel.conf`), в нём указан `ServerName admin.example.com`
-> (совпадает с «Доменом админки» из установщика) и Apache перезагружен. Само приложение
-> определяет домен админки из `domains.admin` и на `https://admin.example.com/`
-> открывает вход в панель, а на основном домене оставляет портфолио.
-
-**Вариант B — отдельные DocumentRoot**:
-
-- `admin.example.com` → `/var/www/html/panel`;
-- `example.com` → `/var/www/html/panel/frontend/mainsite`.
 
 Включите сайт и проверьте конфигурацию:
 
@@ -788,8 +765,7 @@ test/
 │   ├── core/                  # Auth, Database, SiteManager, Crypto, Logger
 │   └── helpers/functions.php
 ├── frontend/
-│   ├── admin/                 # панель: dashboard, сайты, файлы, БД, пользователи
-│   └── mainsite/              # публичное портфолио
+│   └── admin/                 # панель: dashboard, сайты, файлы, БД, пользователи
 └── storage/
     ├── logs/                  # panel.log, php_errors.log
     └── tmp/
