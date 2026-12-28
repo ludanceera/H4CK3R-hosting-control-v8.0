@@ -62,6 +62,11 @@ $defaults = [
     'pma_domain' => (string) panel_config('domains.pma', 'pma.example.com'),
     'sites_path' => dirname(__DIR__) . '/user_sites',
     'backups_path' => dirname(__DIR__) . '/backups',
+    // Каталог сертификатов сайтов (paths.certs) и каталог/имена глобального сертификата панели.
+    'certs_dir' => __DIR__ . '/storage/certs',
+    'ssl_dir' => __DIR__ . '/storage/certs/panel-selfsigned',
+    'ssl_cert_name' => 'fullchain.pem',
+    'ssl_key_name' => 'privkey.pem',
     'apache_enabled' => true,
     'database_enabled' => false,
     'admin_user' => 'admin',
@@ -76,6 +81,19 @@ $finalize = null;
 $vhostSetup = null;
 $form = $defaults;
 
+// Абсолютный путь в стиле Linux: начинается с /, без «..» и нулевых байтов.
+$isAbsolutePath = static function (string $path): bool {
+    if ($path === '' || $path[0] !== '/' || str_contains($path, "\0")) {
+        return false;
+    }
+    foreach (explode('/', $path) as $segment) {
+        if ($segment === '..') {
+            return false;
+        }
+    }
+    return true;
+};
+
 if (request_is_post()) {
     foreach ($defaults as $key => $default) {
         if ($key === 'create_database' || $key === 'apache_enabled' || $key === 'database_enabled') {
@@ -83,6 +101,9 @@ if (request_is_post()) {
         } else {
             $form[$key] = trim((string) ($_POST[$key] ?? ''));
         }
+    }
+    foreach (['sites_path', 'backups_path', 'certs_dir', 'ssl_dir'] as $pathKey) {
+        $form[$pathKey] = rtrim(str_replace('\\', '/', $form[$pathKey]), '/');
     }
 
     if (!$requirementsOk) {
@@ -127,6 +148,28 @@ if (request_is_post()) {
     if (!is_dir($form['backups_path']) && !@mkdir($form['backups_path'], 0750, true)) {
         $errors[] = 'Не удалось создать каталог бэкапов: ' . $form['backups_path'];
     }
+
+    // SSL: каталог и имена файлов сертификата/ключа.
+    if (!$isAbsolutePath($form['certs_dir'])) {
+        $errors[] = 'Каталог сертификатов сайтов: укажите абсолютный путь (начинается с /, без ..).';
+    } elseif (!is_dir($form['certs_dir']) && !@mkdir($form['certs_dir'], 0750, true)) {
+        $errors[] = 'Не удалось создать каталог сертификатов сайтов: ' . $form['certs_dir'];
+    }
+    if (!$isAbsolutePath($form['ssl_dir'])) {
+        $errors[] = 'Каталог сертификата: укажите абсолютный путь (начинается с /, без ..).';
+    } elseif (!is_dir($form['ssl_dir']) && !@mkdir($form['ssl_dir'], 0750, true)) {
+        $errors[] = 'Не удалось создать каталог сертификата: ' . $form['ssl_dir'];
+    }
+    if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/', (string) $form['ssl_cert_name'])) {
+        $errors[] = 'Имя файла сертификата: 1–128 символов, латиница, цифры, точка, дефис и подчёркивание (без слэшей).';
+    }
+    if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/', (string) $form['ssl_key_name'])) {
+        $errors[] = 'Имя файла ключа: 1–128 символов, латиница, цифры, точка, дефис и подчёркивание (без слэшей).';
+    }
+    // Содержимое сертификата и ключа установщик не читает и не проверяет:
+    // пути просто записываются в config.local.php, а читает их Apache (master-процесс от root).
+    // Если файлов по указанным путям нет — helper создаст самоподписанный сертификат.
+
     if (!is_writable(dirname($configFile))) {
         $errors[] = 'Нет прав на запись в backend/config. Выполните установку через CLI или дайте права www-data.';
     }
@@ -242,29 +285,20 @@ if (request_is_post()) {
 
             $logDir = __DIR__ . '/storage/logs';
             $tmpDir = __DIR__ . '/storage/tmp';
-            $certsDir = __DIR__ . '/storage/certs';
-            foreach ([$logDir, $tmpDir, $certsDir] as $dir) {
+            $certsDir = $form['certs_dir'];
+            $sslDir = $form['ssl_dir'];
+            foreach ([$logDir, $tmpDir, $certsDir, $sslDir] as $dir) {
                 if (!is_dir($dir)) {
                     @mkdir($dir, 0750, true);
                 }
             }
 
             $zoneDomain = preg_replace('/^(admin|panel)\./i', '', $form['admin_domain']) ?: $form['admin_domain'];
-            $certPath = '/etc/ssl/certs/' . $zoneDomain . '.crt';
-            $keyPath = '/etc/ssl/private/' . $zoneDomain . '.key';
-            $certCandidates = [
-                ['/var/www/html/cert/' . $zoneDomain . '.crt', '/var/www/html/cert/' . $zoneDomain . '.key'],
-                ['/etc/ssl/certs/' . $zoneDomain . '.crt', '/etc/ssl/private/' . $zoneDomain . '.key'],
-                ['/etc/letsencrypt/live/' . $zoneDomain . '/fullchain.pem', '/etc/letsencrypt/live/' . $zoneDomain . '/privkey.pem'],
-                ['/etc/letsencrypt/live/' . $zoneDomain . '/cert.pem', '/etc/letsencrypt/live/' . $zoneDomain . '/privkey.pem'],
-            ];
-            foreach ($certCandidates as [$candidateCert, $candidateKey]) {
-                if (is_file($candidateCert) && is_file($candidateKey)) {
-                    $certPath = $candidateCert;
-                    $keyPath = $candidateKey;
-                    break;
-                }
-            }
+            // Пути и имена сертификата/ключа берутся из полей установщика.
+            // Если файлов там нет, helper (panel-ops) создаст самоподписанный сертификат
+            // в этом каталоге с этими именами.
+            $certPath = $sslDir . '/' . $form['ssl_cert_name'];
+            $keyPath = $sslDir . '/' . $form['ssl_key_name'];
 
             $local = [
                 'app' => [
@@ -294,7 +328,7 @@ if (request_is_post()) {
                 'paths' => [
                     'sites' => rtrim(str_replace('\\', '/', $form['sites_path']), '/'),
                     'backups' => rtrim(str_replace('\\', '/', $form['backups_path']), '/'),
-                    'certs' => rtrim(str_replace('\\', '/', $certsDir), '/'),
+                    'certs' => $certsDir,
                 ],
                 'apache' => [
                     'enabled' => (bool) $form['apache_enabled'],
@@ -389,6 +423,8 @@ if (request_is_post()) {
                 <div class="info-row"><span>Логин</span><span class="mono"><?= escape($form['admin_user']) ?></span></div>
                 <div class="info-row"><span>Панель</span><span class="mono"><?= escape($loginUrl) ?></span></div>
                 <div class="info-row"><span>База</span><span class="mono"><?= escape($form['db_name']) ?></span></div>
+                <div class="info-row"><span>SSL-сертификат</span><span class="mono"><?= escape((string) ($local['apache']['cert_path'] ?? '')) ?></span></div>
+                <div class="info-row"><span>SSL-ключ</span><span class="mono"><?= escape((string) ($local['apache']['key_path'] ?? '')) ?></span></div>
             </div>
             <?php if (is_array($vhostSetup)): ?>
                 <div class="message <?= $vhostSetup['ok'] ? (empty($vhostSetup['skipped']) ? 'success' : 'info') : 'warning' ?>">
@@ -468,6 +504,31 @@ if (request_is_post()) {
                     <div class="field"><label>Каталог сайтов</label><input name="sites_path" value="<?= escape($form['sites_path']) ?>" required></div>
                     <div class="field"><label>Каталог бэкапов</label><input name="backups_path" value="<?= escape($form['backups_path']) ?>" required></div>
                 </div>
+
+                <div class="divider-label">SSL-сертификат</div>
+                <div class="form-row">
+                    <div class="field">
+                        <label>Каталог сертификата</label>
+                        <input name="ssl_dir" value="<?= escape($form['ssl_dir']) ?>" placeholder="/etc/apache2/ssl/panel" required>
+                        <div class="small muted">Абсолютный путь к каталогу с файлами сертификата и ключа (например, /etc/apache2/ssl/panel). Установщик просто запишет эти пути в конфиг Apache; содержимое файлов не проверяется. Если файлов там нет — helper создаст самоподписанный сертификат с указанными ниже именами.</div>
+                    </div>
+                    <div class="field">
+                        <label>Имя файла сертификата</label>
+                        <input name="ssl_cert_name" value="<?= escape($form['ssl_cert_name']) ?>" placeholder="fullchain.pem" required>
+                    </div>
+                    <div class="field">
+                        <label>Имя файла ключа</label>
+                        <input name="ssl_key_name" value="<?= escape($form['ssl_key_name']) ?>" placeholder="privkey.pem" required>
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="field">
+                        <label>Каталог сертификатов сайтов</label>
+                        <input name="certs_dir" value="<?= escape($form['certs_dir']) ?>" required>
+                        <div class="small muted">Сюда панель сохраняет собственные сертификаты сайтов: <code class="inline">&lt;каталог&gt;/&lt;сайт&gt;/fullchain.pem</code> и <code class="inline">privkey.pem</code> (paths.certs).</div>
+                    </div>
+                </div>
+                <p class="small muted">Если в каталоге сертификата уже лежат файлы сертификата и ключа (например, от провайдера домена), укажите их в полях выше — установщик просто пропишет эти пути в конфиг Apache (<code class="inline">SSLCertificateFile</code> / <code class="inline">SSLCertificateKeyFile</code>) и не будет их читать. Если файлов нет — HTTPS для панели и phpMyAdmin будет на самоподписанном сертификате.</p>
 
                 <div class="two-col">
                     <div class="check-row">

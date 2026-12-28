@@ -226,22 +226,30 @@ function certCoversHosts(string $certFile, array $hosts): bool
     return true;
 }
 
-function generateSelfSignedCert(string $dir, array $hosts, ?string &$error = null): ?array
+function generateSelfSignedCert(string $certFile, string $keyFile, array $hosts, ?string &$error = null): ?array
 {
     $hosts = array_values(array_unique(array_filter(array_map('trim', $hosts))));
     if (!$hosts) {
         $error = 'не заданы домены';
         return null;
     }
-    if (!is_dir($dir) && !@mkdir($dir, 0750, true)) {
-        $error = 'не удалось создать каталог ' . $dir;
+    $certFile = rtrim($certFile, '/\\');
+    $keyFile = rtrim($keyFile, '/\\');
+    if ($certFile === '' || $keyFile === '' || basename($certFile) === '' || basename($keyFile) === '') {
+        $error = 'не заданы пути к файлам сертификата или ключа';
         return null;
     }
+    $certDir = dirname($certFile);
+    $keyDir = dirname($keyFile);
+    foreach (array_unique([$certDir, $keyDir]) as $dir) {
+        if (!is_dir($dir) && !@mkdir($dir, 0750, true)) {
+            $error = 'не удалось создать каталог ' . $dir;
+            return null;
+        }
+    }
 
-    $certFile = rtrim($dir, '/\\') . '/fullchain.pem';
-    $keyFile = rtrim($dir, '/\\') . '/privkey.pem';
-    $tmpCert = rtrim($dir, '/\\') . '/.fullchain.tmp';
-    $tmpKey = rtrim($dir, '/\\') . '/.privkey.tmp';
+    $tmpCert = $certDir . '/.' . basename($certFile) . '.tmp';
+    $tmpKey = $keyDir . '/.' . basename($keyFile) . '.tmp';
     @unlink($tmpCert);
     @unlink($tmpKey);
 
@@ -267,7 +275,7 @@ function generateSelfSignedCert(string $dir, array $hosts, ?string &$error = nul
     if (!@rename($tmpKey, $keyFile) || !@rename($tmpCert, $certFile)) {
         @unlink($tmpKey);
         @unlink($tmpCert);
-        $error = 'не удалось сохранить сертификат в ' . $dir;
+        $error = 'не удалось сохранить сертификат в ' . $certDir;
         return null;
     }
     @chown($keyFile, 'root');
@@ -296,8 +304,23 @@ function ensurePanelSsl(array $apache, string $certsRoot, string $zoneDomain, ar
     }
 
     // 2. Ранее сгенерированный самоподписанный сертификат панели, если он покрывает домены.
-    $dir = rtrim($certsRoot, '/\\') . '/panel-selfsigned';
-    $local = ['cert' => $dir . '/fullchain.pem', 'key' => $dir . '/privkey.pem'];
+    //    Путь и имена файлов задаются в установщике (apache.cert_path / apache.key_path);
+    //    если сертификат из конфига существует, но не покрывает домены панели/phpMyAdmin,
+    //    его не перезаписываем, а берём самоподписанный из стандартного каталога.
+    $defaultCert = rtrim($certsRoot, '/\\') . '/panel-selfsigned/fullchain.pem';
+    $defaultKey = rtrim($certsRoot, '/\\') . '/panel-selfsigned/privkey.pem';
+    $configuredCert = trim((string) ($apache['cert_path'] ?? ''));
+    $configuredKey = trim((string) ($apache['key_path'] ?? ''));
+    $configuredFilesExist = $configuredCert !== '' && $configuredKey !== ''
+        && is_file($configuredCert) && is_file($configuredKey);
+    if ($configuredCert !== '' && $configuredKey !== '' && !$configuredFilesExist) {
+        // Файлов ещё нет — самоподписанный сертификат создаём по путям и именам из конфига.
+        $local = ['cert' => $configuredCert, 'key' => $configuredKey];
+    } else {
+        // Сертификат из конфига не подошёл (или не задан) — стандартный каталог панели.
+        // Существующий сертификат из конфига при этом не перезаписывается.
+        $local = ['cert' => $defaultCert, 'key' => $defaultKey];
+    }
     if (is_file($local['cert']) && is_file($local['key']) && certCoversHosts($local['cert'], $domains)) {
         $notes[] = 'SSL: используется самоподписанный сертификат ' . $local['cert'];
         return $local;
@@ -305,7 +328,7 @@ function ensurePanelSsl(array $apache, string $certsRoot, string $zoneDomain, ar
 
     // 3. Генерируем самоподписанный сертификат под домены панели и phpMyAdmin.
     $error = null;
-    $generated = generateSelfSignedCert($dir, $domains, $error);
+    $generated = generateSelfSignedCert($local['cert'], $local['key'], $domains, $error);
     if ($generated !== null) {
         $notes[] = 'SSL: создан самоподписанный сертификат для ' . implode(', ', $domains) . ' (' . $generated['cert'] . ')';
         return $generated;
@@ -509,16 +532,13 @@ if ($command === 'panel-vhosts-install') {
 
     $sslDomains = [];
     if ($createPanel) {
+        // Проверяем покрытие только по основному имени vhost: wildcard-сертификат
+        // (*.zone) покрывает поддомены (admin.zone, pma.zone), а автоматический
+        // ServerAlias www.<домен> не должен мешать использовать основной сертификат.
         $sslDomains[] = $adminDomain;
-        if (!str_starts_with($adminDomain, 'www.')) {
-            $sslDomains[] = 'www.' . $adminDomain;
-        }
     }
     if ($createPma && $pmaDomain !== '') {
         $sslDomains[] = $pmaDomain;
-        if (!str_starts_with($pmaDomain, 'www.')) {
-            $sslDomains[] = 'www.' . $pmaDomain;
-        }
     }
     $panelSsl = ($createPanel || $createPma)
         ? ensurePanelSsl($apache, $certsRoot, $zoneDomain, $sslDomains, $notes)

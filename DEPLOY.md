@@ -254,40 +254,46 @@ find /var/www/html/phpmyadmin -type l | wc -l     # должно быть 0
 ### 2.6. SSL-сертификат до установки панели
 
 **Вариант с доверенным сертификатом провайдера.** Для панели, phpMyAdmin и поддоменов сайтов
-подойдёт wildcard-сертификат `*.example.com` (+ `example.com`). Нужны два файла:
+подойдёт wildcard-сертификат `*.example.com` (+ `example.com`). Положите полную цепочку в
+`/etc/ssl/certs/example.com.crt`, приватный ключ — в `/etc/ssl/private/example.com.key`.
 
-- сертификат (полная цепочка, например `example.com.crt` или `fullchain.crt`);
-- приватный ключ (`example.com.key`).
+**Как загрузить файлы с Windows на сервер.**
 
-**Как загрузить файлы сертификата на сервер с ПК (Windows).**
-
-1. Откройте **PowerShell на своём ПК** (не консоль сервера) и скопируйте файлы во временную
-   папку сервера `/tmp`:
-
-   ```powershell
-   scp "C:\Users\ВашПользователь\Downloads\example.com.crt" `
-       "C:\Users\ВашПользователь\Downloads\example.com.key" `
-       root@203.0.113.10:/tmp/
-   ```
-
-   Если SSH-порт не 22 — добавьте `-P 2222`. Подойдёт и WinSCP/FileZilla (протокол SFTP,
-   порт 22, пользователь `root`): перетащите файлы в `/tmp`.
-
-2. На сервере переместите файлы в системные каталоги и задайте права:
+1. На сервере (по SSH) создайте каталоги для приёма файлов:
 
    ```bash
-   sudo mkdir -p /etc/ssl/private
-   sudo mv /tmp/example.com.crt /etc/ssl/certs/example.com.crt
-   sudo mv /tmp/example.com.key /etc/ssl/private/example.com.key
+   sudo mkdir -p /tmp/cert-upload /etc/ssl/certs /etc/ssl/private
+   ```
+
+2. На **вашем компьютере** откройте Windows PowerShell (Win+R → `powershell`) и выполните
+   `scp` из PowerShell, а не в SSH-консоли сервера — в Linux на сервере нет диска `C:`,
+   а обратный апостроф в bash выполняет команду, а не переносит строку. Пути заключите в кавычки:
+
+   ```powershell
+   scp "C:\Users\ВашПользователь\Downloads\example.com.crt" root@203.0.113.10:/tmp/cert-upload/
+   scp "C:\Users\ВашПользователь\Downloads\example.com.key" root@203.0.113.10:/tmp/cert-upload/
+   ```
+
+   Если файлов цепочки несколько (например, `ca-bundle.crt`), добавьте их в ту же команду
+   или отдельными `scp`. Если `scp` не найден — включите компонент Windows «Клиент OpenSSH»
+   (Параметры → Приложение → Дополнительные компоненты) или используйте WinSCP/FileZilla:
+   подключение по SFTP, хост — IP сервера, порт 22, пользователь `root`, перетащить файлы
+   в `/tmp/cert-upload`.
+
+3. Вернитесь в SSH-консоль сервера и перенесите файлы на место, выставив владельца и права:
+
+   ```bash
+   sudo mv /tmp/cert-upload/example.com.crt /etc/ssl/certs/example.com.crt
+   sudo mv /tmp/cert-upload/example.com.key /etc/ssl/private/example.com.key
    sudo chown root:root /etc/ssl/certs/example.com.crt /etc/ssl/private/example.com.key
    sudo chmod 644 /etc/ssl/certs/example.com.crt
    sudo chmod 600 /etc/ssl/private/example.com.key
    ```
 
-   Если цепочка отдельным файлом (`ca-bundle.crt`), сначала загрузите и его в `/tmp`, затем
-   склейте: `cat /tmp/example.com.crt /tmp/ca-bundle.crt | sudo tee /etc/ssl/certs/example.com.crt > /dev/null`.
+   Если сертификат и ключ лежат в другом каталоге (например, `/etc/apache2/ssl/panel`),
+   перенесите их туда и укажите этот каталог и имена файлов в установщике (см. ниже).
 
-3. Проверьте, что сертификат и ключ соответствуют друг другу:
+4. Проверьте, что сертификат и ключ подходят друг к другу и посмотрите срок действия:
 
    ```bash
    # хеши сертификата и ключа должны совпасть
@@ -296,11 +302,8 @@ find /var/www/html/phpmyadmin -type l | wc -l     # должно быть 0
    openssl x509 -in /etc/ssl/certs/example.com.crt -noout -subject -issuer -dates -ext subjectAltName
    ```
 
-   В `subjectAltName` должны быть `*.example.com` и `example.com` (для wildcard-сертификата).
-
-Если ключ был с паролем — расшифруйте его на сервере перед использованием:
-`sudo openssl pkey -in /etc/ssl/private/example.com.key -out /etc/ssl/private/example.com.key.dec`
-и подставьте `example.com.key.dec` в конфиг/переименуйте.
+Если ключ был с паролем — расшифруйте: `openssl pkey -in key.pem -out key.dec` и используйте
+`key.dec`. Если цепочка отдельная (`ca-bundle.crt`) — склейте её с сертификатом в один `.crt`.
 
 **Если доверенного сертификата нет** — ничего не кладите: при установке панель сама сгенерирует
 самоподписанный сертификат для доменов панели и phpMyAdmin (SAN: `admin.example.com`,
@@ -309,84 +312,37 @@ find /var/www/html/phpmyadmin -type l | wc -l     # должно быть 0
 Браузер покажет предупреждение — позже положите доверенный сертификат по путям выше и выполните
 `sudo /var/www/html/panel/backend/bin/panel-ops panel-vhosts-install`.
 
+В установщике (раздел «SSL-сертификат») можно явно задать:
+
+- **Каталог сертификата** (`ssl_dir`) — абсолютный путь к каталогу с файлами сертификата и ключа,
+  например `/etc/apache2/ssl/panel`;
+- **Имя файла сертификата** (`ssl_cert_name`, по умолчанию `fullchain.pem`);
+- **Имя файла ключа** (`ssl_key_name`, по умолчанию `privkey.pem`);
+- **Каталог сертификатов сайтов** (`certs_dir`, по умолчанию `/var/www/html/panel/storage/certs`,
+  записывается в `paths.certs`).
+
+Установщик не читает и не проверяет содержимое сертификата и ключа: он просто записывает пути
+`<ssl_dir>/<ssl_cert_name>` и `<ssl_dir>/<ssl_key_name>` в `apache.cert_path` / `apache.key_path`.
+Читает их Apache (master-процесс от root), поэтому права вида `root:root 600` на ключ допустимы —
+веб-пользователю `www-data` доступ к ключу не нужен. Проверить пару «сертификат + ключ» можно
+вручную через `openssl` (команды — в разделе 2.6).
+
+Если файлов по указанным путям нет — helper (он запускается от root) создаст самоподписанный
+сертификат в этом каталоге с указанными именами. Если сертификат из конфига существует, но не
+покрывает основные домены панели/phpMyAdmin, helper не перезаписывает его, а генерирует
+самоподписанный в `storage/certs/panel-selfsigned/`.
+
+Helper проверяет покрытие сертификатом по основным именам vhost'ов: `admin.example.com`,
+`pma.example.com`, имени сайта и дополнительного домена. Wildcard-сертификат `*.example.com`
+(вместе с `example.com` в SAN) покрывает все поддомены одного уровня — `admin.example.com`,
+`pma.example.com`, `demo.example.com` — и применяется как основной сертификат к панели,
+phpMyAdmin и сайтам. Автоматический `ServerAlias www.<домен>` отдельно не проверяется и не
+мешает использовать wildcard.
+
 > Сертификат только на `example.com` (без wildcard) не покроет `admin.example.com` и
 > `pma.example.com` — для них будет создан самоподписанный, а для сайтов можно загрузить
-> свой сертификат во вкладке «SSL» панели.
-
-**Создание Apache-конфига (vhost) для домена панели с этим SSL-сертификатом (вручную).**
-Если хотите, чтобы домен админки сразу открывался по HTTPS с загруженным сертификатом,
-создайте `/etc/apache2/sites-available/panel.conf` (DocumentRoot появится после клонирования
-панели в разделе 3.1):
-
-```apache
-<VirtualHost *:80>
-    ServerName admin.example.com
-    Redirect permanent / https://admin.example.com/
-</VirtualHost>
-
-<VirtualHost *:443>
-    ServerName admin.example.com
-    ServerAlias www.admin.example.com
-
-    DocumentRoot /var/www/html/panel
-    DirectoryIndex index.php
-
-    SSLEngine on
-    SSLCertificateFile      /etc/ssl/certs/example.com.crt
-    SSLCertificateKeyFile   /etc/ssl/private/example.com.key
-    SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1
-
-    <Directory /var/www/html/panel>
-        Options -Indexes +FollowSymLinks
-        AllowOverride All
-        Require all granted
-    </Directory>
-
-    ErrorLog ${APACHE_LOG_DIR}/panel-ssl-error.log
-    CustomLog ${APACHE_LOG_DIR}/panel-ssl-access.log combined
-</VirtualHost>
-```
-
-Включите конфиг:
-
-```bash
-sudo tee /etc/apache2/sites-available/panel.conf > /dev/null <<'EOF'
-<VirtualHost *:80>
-    ServerName admin.example.com
-    Redirect permanent / https://admin.example.com/
-</VirtualHost>
-
-<VirtualHost *:443>
-    ServerName admin.example.com
-    ServerAlias www.admin.example.com
-
-    DocumentRoot /var/www/html/panel
-    DirectoryIndex index.php
-
-    SSLEngine on
-    SSLCertificateFile      /etc/ssl/certs/example.com.crt
-    SSLCertificateKeyFile   /etc/ssl/private/example.com.key
-    SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1
-
-    <Directory /var/www/html/panel>
-        Options -Indexes +FollowSymLinks
-        AllowOverride All
-        Require all granted
-    </Directory>
-
-    ErrorLog ${APACHE_LOG_DIR}/panel-ssl-error.log
-    CustomLog ${APACHE_LOG_DIR}/panel-ssl-access.log combined
-</VirtualHost>
-EOF
-sudo a2ensite panel.conf
-sudo apachectl configtest
-sudo systemctl reload apache2
-```
-
-Для phpMyAdmin аналогично создайте `/etc/apache2/sites-available/pma.conf` с
-`ServerName pma.example.com` и `DocumentRoot /var/www/html/phpmyadmin` — либо поручите создание
-`panel.conf` и `pma.conf` установщику панели (раздел 3.6), который возьмёт этот же сертификат
-автоматически.
+> свой сертификат во вкладке «SSL» панели. Wildcard `*.example.com` не покрывает второй
+> уровень вроде `www.admin.example.com` — для него нужен отдельный сертификат или SAN.
 
 ---
 
@@ -525,12 +481,10 @@ sudo visudo -cf /etc/sudoers.d/panel-ops
 - `panel-ops` и его родительские каталоги не должны быть доступны на запись `www-data`;
 - не добавляйте в sudoers `php`, `a2ensite`, `systemctl` или `apachectl` — только helper.
 
-### 3.5. Vhost для установщика
+### 3.5. Временный vhost для установщика
 
-Если в разделе 2.6 вы уже создали `panel.conf` с HTTPS — этот шаг можно пропустить.
-
-Иначе: `setup.sh` заменяет `000-default.conf` на catch-all редирект HTTP→HTTPS, поэтому для входа
-в установщик до его запуска создайте минимальный HTTP-vhost для домена админки. После установки
+`setup.sh` заменяет `000-default.conf` на catch-all редирект HTTP→HTTPS, поэтому для входа в
+установщик до его запуска создайте минимальный HTTP-vhost для домена админки. После установки
 установщик сам заменит его на полноценный `panel.conf` с HTTPS:
 
 ```bash
@@ -564,8 +518,7 @@ sudo systemctl reload apache2
    sudo chmod 640 /var/www/html/panel/backend/config/install.key
    ```
 
-2. Откройте в браузере (если `panel.conf` с HTTPS уже создан в разделе 2.6 — используйте
-   `https://`, иначе `http://`):
+2. Откройте в браузере:
 
    ```text
    http://admin.example.com/install.php?key=ВАШ_КЛЮЧ
